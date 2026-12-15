@@ -827,17 +827,51 @@ public final class Config {
     }
 
     public JSONObject bulkModels(String action, JSONArray uids) throws JSONException {
+        return bulkModelsScoped(action, uids, "", null);
+    }
+
+    /**
+     * Bulk model operations. Targets are either the given uids or — when uids is empty —
+     * every model matching scope+filters, computed server-side so operations like
+     * "hide unselected" really cover the whole scope and not just the first page
+     * the dashboard happens to show.
+     */
+    public JSONObject bulkModelsScoped(String action, JSONArray uids, String scope, JSONObject filters) throws JSONException {
         synchronized (lock) {
             JSONObject models = root.getJSONObject("models");
             List<String> targets = new ArrayList<>();
-            if (uids != null) {
+            if ("hideUnselected".equals(action)) {
+                // The scope comes from scope+filters; uids are the models to KEEP visible.
+                Iterator<String> it = models.keys();
+                while (it.hasNext()) {
+                    String u = it.next();
+                    JSONObject m = models.optJSONObject(u);
+                    if (m == null) continue;
+                    if ("enabled".equals(scope) && !m.optBoolean("enabled")) continue;
+                    if (!matchesFilters(m, filters)) continue;
+                    targets.add(u);
+                }
+                java.util.Set<String> sel = new java.util.HashSet<>();
+                if (uids != null) for (int i = 0; i < uids.length(); i++) sel.add(uids.optString(i, ""));
+                List<String> rest = new ArrayList<>();
+                for (String u : targets) if (!sel.contains(u)) rest.add(u);
+                targets = rest;
+                action = "hide";
+            } else if (uids != null && uids.length() > 0) {
                 for (int i = 0; i < uids.length(); i++) {
                     String u = uids.optString(i, "");
                     if (models.has(u)) targets.add(u);
                 }
             } else {
                 Iterator<String> it = models.keys();
-                while (it.hasNext()) targets.add(it.next());
+                while (it.hasNext()) {
+                    String u = it.next();
+                    JSONObject m = models.optJSONObject(u);
+                    if (m == null) continue;
+                    if ("enabled".equals(scope) && !m.optBoolean("enabled")) continue;
+                    if (!matchesFilters(m, filters)) continue;
+                    targets.add(u);
+                }
             }
             for (String u : targets) {
                 JSONObject m = models.optJSONObject(u);
@@ -865,6 +899,43 @@ public final class Config {
             dirty = true;
             return publicStateLocked(false, 0, port(), 0);
         }
+    }
+
+    /** Server-side mirror of the dashboard model filters; null/empty filters match everything. */
+    private boolean matchesFilters(JSONObject m, JSONObject f) throws JSONException {
+        if (f == null) return true;
+        String provider = f.optString("provider", "");
+        if (!provider.isEmpty() && !provider.equals(m.optString("provider"))) return false;
+        String kind = f.optString("kind", "");
+        if (!kind.isEmpty() && !"all".equals(kind) && !kind.equals(m.optString("kind"))) return false;
+        for (String flag : new String[]{"enabled", "hidden", "favorite"}) {
+            if (f.has(flag) && f.opt(flag) instanceof Boolean && f.optBoolean(flag) != m.optBoolean(flag)) return false;
+        }
+        String query = f.optString("query", "").trim().toLowerCase(Locale.ROOT);
+        if (!query.isEmpty()) {
+            String hay = (m.optString("id", "") + " " + m.optString("alias", "") + " " + m.optString("uid", "")).toLowerCase(Locale.ROOT);
+            if (!hay.contains(query)) return false;
+        }
+        String cap = f.optString("capability", "");
+        if (cap.isEmpty() || "all".equals(cap)) return true;
+        JSONObject caps = m.optJSONObject("caps");
+        JSONObject test = m.optJSONObject("test");
+        JSONObject chat = test == null ? null : test.optJSONObject("chat");
+        boolean okChat = chat != null && chat.optBoolean("ok", false);
+        boolean failChat = chat != null && chat.has("ok") && !chat.optBoolean("ok", true);
+        if ("healthy".equals(cap) || "passed".equals(cap)) return okChat;
+        if ("failed".equals(cap)) return failChat;
+        if ("untested".equals(cap)) return chat == null;
+        if (caps == null) return false;
+        if ("image".equals(cap)) return "yes".equals(caps.optString("image"));
+        if ("noImage".equals(cap)) return "no".equals(caps.optString("image"));
+        if ("tools".equals(cap)) return "yes".equals(caps.optString("tools"));
+        if ("noTools".equals(cap)) return "no".equals(caps.optString("tools"));
+        if ("stream".equals(cap)) return "yes".equals(caps.optString("stream"));
+        if ("noStream".equals(cap)) return "no".equals(caps.optString("stream"));
+        if ("audio".equals(cap)) return "yes".equals(caps.optString("audio"));
+        if ("video".equals(cap)) return "yes".equals(caps.optString("video"));
+        return true;
     }
 
     public void resetCooldowns(String uid) throws JSONException {

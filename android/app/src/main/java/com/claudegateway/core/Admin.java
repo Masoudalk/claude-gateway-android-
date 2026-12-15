@@ -249,7 +249,8 @@ public final class Admin {
             return;
         }
         if ("/api/model/bulk".equals(p)) {
-            cfg.bulkModels(b.optString("action"), b.optJSONArray("uids"));
+            cfg.bulkModelsScoped(b.optString("action"), b.optJSONArray("uids"),
+                    b.optString("scope", ""), b.optJSONObject("filters"));
             cfg.autoDefault();
             cfg.markDirty();
             sendState(ex);

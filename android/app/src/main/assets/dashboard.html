@@ -148,7 +148,7 @@ var TABS = [
   ["cc", "🤖 Claude Code"], ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"],
   ["backup", "💾 النسخ"], ["set", "⚙️ الإعدادات"], ["diag", "🩺 التشخيص"]
 ];
-var VIS = { q: "", prov: "", kind: "chat", working: false, hideFailed: false, showHidden: false, capability: "all", selected: {}, limit: 60 };
+var VIS = { q: "", prov: "", kind: "chat", working: false, hideFailed: false, showHidden: false, capability: "all", enabled: "all", fav: false, sort: "default", selected: {}, limit: 60 };
 var PRESETS = [
   { n: "NVIDIA Build", t: "openai", u: "https://integrate.api.nvidia.com/v1", r: 40 },
   { n: "OpenRouter", t: "openai", u: "https://openrouter.ai/api/v1", r: 20 },
@@ -618,26 +618,43 @@ function tModels(m) {
   var hideFailed = h("input", { type: "checkbox", checked: VIS.hideFailed, onchange: function () { VIS.hideFailed = this.checked; renderModelList(); } });
   var showHidden = h("input", { type: "checkbox", checked: VIS.showHidden, onchange: function () { VIS.showHidden = this.checked; renderModelList(); } });
   var cap = h("select", { onchange: function () { VIS.capability = this.value; renderModelList(); } },
-    [ ["all", "كل القدرات"], ["healthy", "ناجح نصياً"], ["failed", "فشل نصي معروف"],
+    [ ["all", "كل القدرات"], ["healthy", "ناجح نصياً"], ["failed", "فشل نصي معروف"], ["untested", "غير مختبر نصياً"],
       ["image", "يدعم الصور (مختبر/معلن)"], ["noImage", "لا يدعم الصور (مؤكد)"], ["tools", "يدعم الأدوات"],
       ["noTools", "لا يدعم الأدوات (مؤكد)"], ["stream", "يدعم البث"], ["noStream", "لا يدعم البث (مؤكد)"],
       ["audio", "يعلن دعم الصوت"], ["video", "يعلن دعم الفيديو"] ]
       .map(function (x) { return h("option", { value: x[0], selected: VIS.capability === x[0] }, x[1]); }));
+  var enF = h("select", { onchange: function () { VIS.enabled = this.value; renderModelList(); } },
+    [["all", "الحالة: الكل"], ["on", "المفعلة فقط"], ["off", "المعطلة فقط"]].map(function (x) {
+      return h("option", { value: x[0], selected: VIS.enabled === x[0] }, x[1]);
+    }));
+  var sortF = h("select", { onchange: function () { VIS.sort = this.value; renderModelList(); } },
+    [["default", "الفرز: مفضلة ثم اسم"], ["name", "الاسم/المعرف"], ["provider", "المزود"],
+     ["status", "الحالة الصحية"], ["latency", "زمن الاستجابة"]].map(function (x) {
+      return h("option", { value: x[0], selected: VIS.sort === x[0] }, x[1]);
+    }));
+  var favF = h("input", { type: "checkbox", checked: VIS.fav, onchange: function () { VIS.fav = this.checked; renderModelList(); } });
 
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "النماذج" }),
     h("p", { class: "sec", text: "بيانات الصوت والفيديو المعروضة مأخوذة من وصف المزود عند توفره، وليست اختبار توافق فعلياً مع رسائل Claude Code. unknown تعني لا توجد بيانات كافية." }),
-    h("div", { class: "grid" }, field("بحث", q), field("المزود", prov), field("النوع", kind), field("القدرات", cap), field("أقصى عدد معروض", limit)),
+    h("div", { class: "grid" }, field("بحث", q), field("المزود", prov), field("النوع", kind), field("القدرات", cap),
+      field("الحالة", enF), field("الفرز", sortF), field("أقصى عدد معروض", limit)),
     h("div", { class: "row" },
       h("label", { class: "chk" }, working, h("span", { text: "الناجح فقط" })),
       h("label", { class: "chk" }, hideFailed, h("span", { text: "إخفاء الفاشل" })),
-      h("label", { class: "chk" }, showHidden, h("span", { text: "إظهار النماذج المخفية" }))),
+      h("label", { class: "chk" }, showHidden, h("span", { text: "إظهار النماذج المخفية" })),
+      h("label", { class: "chk" }, favF, h("span", { text: "المفضلة فقط ★" }))),
     h("div", null,
       btn("تحديد المعروض", "g sm", function () { filteredModels().slice(0, VIS.limit).forEach(function (x) { VIS.selected[x.uid] = true; }); renderModelList(); }),
+      btn("تحديد الكل المفلتر", "g sm", function () { filteredModels().forEach(function (x) { VIS.selected[x.uid] = true; }); renderModelList(); }),
       btn("إلغاء التحديد", "g sm", function () { VIS.selected = {}; renderModelList(); }),
       btn("تفعيل المحدد", "g sm", function () { bulk("enable", selectedUids()); }),
       btn("تعطيل المحدد", "g sm", function () { bulk("disable", selectedUids()); }),
       btn("إخفاء المحدد", "g sm", function () { bulk("hide", selectedUids()); }),
+      btn("إخفاء غير المحدد", "g sm", function () {
+        if (!confirm("سيُخفى كل نموذج غير محدد يطابق الفلاتر الحالية — كل النماذج المطابقة، وليس المعروض فقط. متابعة؟")) return;
+        bulkScoped("hideUnselected", selectedUids());
+      }),
       btn("إظهار المحدد", "g sm", function () { bulk("unhide", selectedUids()); }),
       btn("تمييز المحدد ★", "g sm", function () { bulk("favorite", selectedUids()); }),
       btn("إلغاء تمييز المحدد", "g sm", function () { bulk("unfavorite", selectedUids()); }),
@@ -668,11 +685,15 @@ function filteredModels() {
     if (m.hidden && !VIS.showHidden) return false;
     if (VIS.prov && m.provider !== VIS.prov) return false;
     if (VIS.kind !== "all" && m.kind !== VIS.kind) return false;
+    if (VIS.enabled === "on" && !m.enabled) return false;
+    if (VIS.enabled === "off" && m.enabled) return false;
+    if (VIS.fav && !m.favorite) return false;
     if (VIS.working && !(m.test && m.test.chat && m.test.chat.ok === true)) return false;
     if (VIS.hideFailed && m.test && m.test.chat && m.test.chat.ok === false) return false;
     var caps = m.caps || {}, tests = m.test || {};
     if (VIS.capability === "healthy" && !(tests.chat && tests.chat.ok === true)) return false;
     if (VIS.capability === "failed" && !(tests.chat && tests.chat.ok === false)) return false;
+    if (VIS.capability === "untested" && tests.chat) return false;
     if (VIS.capability === "image" && caps.image !== "yes") return false;
     if (VIS.capability === "noImage" && caps.image !== "no") return false;
     if (VIS.capability === "tools" && caps.tools !== "yes") return false;
@@ -684,12 +705,40 @@ function filteredModels() {
     if (q && (m.uid + " " + m.id + " " + (m.alias || "")).toLowerCase().indexOf(q) < 0) return false;
     return true;
   });
+  var healthRank = { ok: 0, slow: 1, unknown: 2, failed: 3, auth: 4, stopped: 5 };
   rows.sort(function (a, b) {
+    if (VIS.sort === "name") return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+    if (VIS.sort === "provider") {
+      if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
+      return a.id < b.id ? -1 : 1;
+    }
+    if (VIS.sort === "status") {
+      var ra = healthRank[a.health] === undefined ? 2 : healthRank[a.health];
+      var rb = healthRank[b.health] === undefined ? 2 : healthRank[b.health];
+      if (ra !== rb) return ra - rb;
+      return a.id < b.id ? -1 : 1;
+    }
+    if (VIS.sort === "latency") {
+      var la = (a.test && a.test.chat && a.test.chat.ok) ? (a.test.chat.ms || 1e12) : 1e12;
+      var lb = (b.test && b.test.chat && b.test.chat.ok) ? (b.test.chat.ms || 1e12) : 1e12;
+      if (la !== lb) return la - lb;
+      return a.id < b.id ? -1 : 1;
+    }
     if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
     if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
     return a.id < b.id ? -1 : 1;
   });
   return rows;
+}
+async function bulkScoped(action, uids) {
+  var payload = { action: action, uids: uids || [], scope: "all", filters: {
+    provider: VIS.prov || "", kind: VIS.kind || "all", capability: VIS.capability || "all",
+    query: VIS.q || "",
+    enabled: VIS.enabled === "on" ? true : (VIS.enabled === "off" ? false : null)
+  } };
+  var r = await post("/api/model/bulk", payload);
+  if (r.error) return toast(apiErr(r));
+  S = r; toast("تم"); draw();
 }
 function renderModelList() {
   var box = $("mlist");
@@ -733,6 +782,7 @@ function renderModelList() {
         m.mergeRoles ? badge("mergeRoles", "wn") : null,
         cool ? badge("مهلة حتى " + new Date(m.cool.until).toLocaleTimeString("ar"), "no") : null),
       cool && m.cool.err ? h("div", { class: "er", text: m.cool.err }) : null,
+      (test && test.chat) ? h("div", { class: "mut", text: "آخر فحص: " + new Date(test.chat.at || test.at || 0).toLocaleString("ar") + " — " + fmtMs(test.chat.ms) + (test.chat.ok ? "" : (" | " + String(test.chat.error || "").slice(0, 90))) }) : null,
       h("div", { class: "mut", text: (m.price && (m.price.in || m.price.out)) ? ("السعر: $" + m.price.in + " / $" + m.price.out + " لكل مليون توكن") : "السعر: غير معروف" }),
       h("div", null,
         btn("نص", "g sm", function () { runTest(m.uid, "chat"); }),

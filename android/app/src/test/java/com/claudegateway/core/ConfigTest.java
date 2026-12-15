@@ -224,6 +224,35 @@ public class ConfigTest {
     }
 
     @Test
+    public void hideUnselectedCoversWholeScopeAndScopedFiltersWork() throws Exception {
+        Config c = open();
+        JSONObject p = provider(c, "sk-bulk-123456");
+        String pid = p.optString("id");
+        JSONObject sel = c.addManualModel(pid, "keep-sel", "");
+        c.updateModel(sel.optString("uid"), new JSONObject().put("enabled", true));
+        String u1 = sel.optString("uid");
+        java.util.List<String> others = new java.util.ArrayList<>();
+        for (String id : new String[]{"bulk-2", "bulk-3", "bulk-4"}) {
+            JSONObject m = c.addManualModel(pid, id, "");
+            c.updateModel(m.optString("uid"), new JSONObject().put("enabled", true));
+            others.add(m.optString("uid"));
+        }
+        JSONObject off = c.addManualModel(pid, "bulk-off", ""); // disabled: outside the enabled scope
+
+        c.bulkModelsScoped("hideUnselected", new org.json.JSONArray().put(u1), "all",
+                new JSONObject().put("enabled", true));
+        assertFalse("the selected model stays visible", c.model(u1).optBoolean("hidden"));
+        for (String u : others) assertTrue("unselected in-scope models are hidden: " + u, c.model(u).optBoolean("hidden"));
+        assertFalse("disabled model is outside the enabled scope", c.model(off.optString("uid")).optBoolean("hidden"));
+
+        // A query filter targets only the matching models, server-side.
+        c.bulkModelsScoped("disable", null, "all", new JSONObject().put("query", "bulk-3"));
+        assertFalse(c.model(others.get(1)).optBoolean("enabled"));
+        assertTrue(c.model(others.get(0)).optBoolean("enabled"));
+        assertTrue(c.model(others.get(2)).optBoolean("enabled"));
+    }
+
+    @Test
     public void providerSyncMetadataPersistsAcrossReload() throws Exception {
         Config c = open();
         JSONObject p = provider(c, "sk-sync-123456");
