@@ -46,6 +46,51 @@ public final class Gateway {
         }
     }
 
+    /** Outcome of turning a client-supplied model name into a routing target. */
+    public static final class Resolution {
+        public final Target target;
+        /** "direct" | "combo" | "discovery-alias" | "haiku-tier" | "sonnet-tier" | "opus-tier" | "default" */
+        public final String source;
+        public final String tier;
+        public final String comboId;
+        public final String comboName;
+        public final String resolvedUid;
+        public final String strategy;
+        public final String requestedModel;
+        public final int errorStatus;
+        public final String errorType;
+        public final String errorText;
+
+        private Resolution(Target target, String source, String tier, String requestedModel,
+                           int errorStatus, String errorType, String errorText) {
+            this.target = target;
+            this.source = source;
+            this.tier = tier;
+            this.comboId = target != null && target.combo != null ? target.combo.optString("id") : "";
+            this.comboName = target != null && target.combo != null ? target.combo.optString("name") : "";
+            this.resolvedUid = target != null && target.model != null ? target.model.optString("uid") : "";
+            this.strategy = target != null && target.combo != null ? comboStrategy(target.combo) : "single";
+            this.requestedModel = requestedModel;
+            this.errorStatus = errorStatus;
+            this.errorType = errorType;
+            this.errorText = errorText;
+        }
+
+        static Resolution of(Target t, String source, String tier, String requested) {
+            return new Resolution(t, source, tier, requested, 0, null, null);
+        }
+
+        static Resolution error(int status, String type, String text, String requested) {
+            return new Resolution(null, "", "", requested, status, type, text);
+        }
+
+        static String comboStrategy(JSONObject c) {
+            String s = c == null ? "" : c.optString("strategy", "");
+            if ("random_fallback".equals(s) || "round_robin".equals(s)) return s;
+            return "priority_sequential";
+        }
+    }
+
     private static final class UpResult {
         Upstream.Call call;
         JSONObject model;
@@ -60,6 +105,9 @@ public final class Gateway {
     private final LogBook log;
     private final Upstream up;
     private final ScheduledExecutorService scheduler;
+    private final java.util.concurrent.ExecutorService syncPool;
+    private final ScheduledExecutorService syncScheduler;
+    private final TestQueue queue;
 
     public Gateway(Config cfg, LogBook log) {
         this.cfg = cfg;
@@ -73,77 +121,110 @@ public final class Gateway {
                 return t;
             }
         });
+        this.syncPool = Executors.newCachedThreadPool(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "gateway-sync");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        this.syncScheduler = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "gateway-sync-tick");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        this.syncScheduler.scheduleWithFixedDelay(new Runnable() {
+            @Override
+            public void run() {
+                periodicSync();
+            }
+        }, 5, 5, TimeUnit.MINUTES);
+        this.queue = new TestQueue(cfg, new TestQueue.Runner() {
+            @Override
+            public JSONObject run(JSONObject model, String kind) throws Exception {
+                // runTest returns the mutated model; the queue needs this run's result object.
+                runTest(model, kind);
+                JSONObject t = model.optJSONObject("test");
+                JSONObject r = t == null ? null : t.optJSONObject(kind);
+                if (r == null) {
+                    r = new JSONObject();
+                    r.put("ok", false);
+                    r.put("error", "no result recorded");
+                }
+                return r;
+            }
+        });
+    }
+
+    public TestQueue testQueue() {
+        return queue;
     }
 
     public void close() {
+        queue.shutdown();
         scheduler.shutdownNow();
+        syncScheduler.shutdownNow();
+        syncPool.shutdownNow();
     }
 
     // ------------------------------------------------------------ target selection
 
-    public Target findTarget(String name) throws Exception {
-        JSONArray combos = cfg.combos();
-        if (name != null && !name.isEmpty()) {
+    /**
+     * Resolves a client-supplied model name to a routing target.
+     * Priority: combo name -> direct model (id/alias/uid) -> discovery alias ->
+     * default model (only when the request names no model) -> tier mapping -> explicit error.
+     * Unknown names never silently fall back to the default model and ad-hoc models are
+     * never created: an unknown name is a clear {@code model_not_found} error.
+     */
+    public Resolution resolve(String name) throws Exception {
+        String req = name == null ? "" : name.trim();
+        if (!req.isEmpty()) {
+            JSONArray combos = cfg.combos();
             for (int i = 0; i < combos.length(); i++) {
                 JSONObject c = combos.optJSONObject(i);
-                if (c != null && name.equals(c.optString("name"))) return new Target(null, c);
+                if (c != null && req.equals(c.optString("name"))) return Resolution.of(new Target(null, c), "combo", "", req);
             }
-        }
-        if (name != null && !name.isEmpty()) {
-            JSONObject m = hit(name, true);
-            if (m == null) m = hit(name, false);
-            if (m != null) return new Target(m, null);
-        }
-        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        String[] kinds = {"haiku", "sonnet", "opus"};
-        for (String k : kinds) {
-            if (n.contains(k)) {
-                JSONObject t = cfg.resolveSelection(cfg.settings().getJSONObject("map").optString(k));
-                if (t != null) {
-                    JSONObject m = t.optJSONObject("model");
-                    JSONObject c = t.optJSONObject("combo");
-                    if (m != null || c != null) return new Target(m, c);
+            JSONObject m = hit(req, true);
+            if (m == null) m = hit(req, false);
+            if (m != null) return Resolution.of(new Target(m, null), "direct", "", req);
+            if (req.startsWith("claude/")) {
+                String uid = cfg.unalias(req);
+                if (uid != null) {
+                    if (uid.startsWith("combo:")) {
+                        JSONObject c = cfg.combo(uid.substring("combo:".length()));
+                        if (c != null) return Resolution.of(new Target(null, c), "discovery-alias", "", req);
+                    } else {
+                        JSONObject am = cfg.model(uid);
+                        if (am != null) return Resolution.of(new Target(am, null), "discovery-alias", "", req);
+                    }
                 }
             }
-        }
-        JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
-        if (def != null) {
-            JSONObject dm = def.optJSONObject("model");
-            JSONObject dc = def.optJSONObject("combo");
-            if (dm != null || dc != null) return new Target(dm, dc);
-        }
-        if (name != null && name.contains("/")) {
-            JSONObject provider = null;
-            if (def != null && def.optJSONObject("model") != null) {
-                provider = cfg.provider(def.getJSONObject("model").optString("provider"));
+        } else {
+            JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
+            if (def != null && (def.optJSONObject("model") != null || def.optJSONObject("combo") != null)) {
+                return Resolution.of(new Target(def.optJSONObject("model"), def.optJSONObject("combo")), "default", "", req);
             }
-            if (provider == null && cfg.providers().length() > 0) provider = cfg.providers().optJSONObject(0);
-            if (provider != null) {
-                JSONObject m = cfg.newModel(provider.optString("id"), name, null);
-                m.put("enabled", true);
-                m.put("adhoc", true);
-                return new Target(m, null);
-            }
+            return Resolution.error(400, "invalid_request_error",
+                    "لم يُرسل الطلب أي نموذج، ولا يوجد نموذج افتراضي مضبوط في الإعدادات.", req);
         }
-        JSONObject first = null;
-        JSONObject models = cfg.models();
-        Iterator<String> it = models.keys();
-        while (it.hasNext()) {
-            JSONObject m = models.optJSONObject(it.next());
-            if (m == null) continue;
-            if ("chat".equals(m.optString("kind"))) {
-                if (m.optBoolean("enabled")) return new Target(m, null);
-                if (first == null) first = m;
+        String n = req.toLowerCase(Locale.ROOT);
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            if (!n.contains(k)) continue;
+            JSONObject t = cfg.resolveSelection(cfg.settings().getJSONObject("map").optString(k, ""));
+            if (t != null && (t.optJSONObject("model") != null || t.optJSONObject("combo") != null)) {
+                return Resolution.of(new Target(t.optJSONObject("model"), t.optJSONObject("combo")), k + "-tier", k, req);
             }
+            return Resolution.error(404, "not_found_error",
+                    "النموذج \"" + req + "\" غير معروف، وخريطة فئة \"" + k + "\" غير مضبوطة."
+                            + " اضبط الفئة المستهدفة من صفحة Claude Code أو أضف النموذج إلى الكاتالوج.", req);
         }
-        if (first == null) {
-            it = models.keys();
-            while (it.hasNext()) {
-                JSONObject m = models.optJSONObject(it.next());
-                if (m != null) { first = m; break; }
-            }
-        }
-        return first == null ? null : new Target(first, null);
+        return Resolution.error(404, "not_found_error",
+                "النموذج \"" + req + "\" غير معروف. أضفه من صفحة النماذج أو حدّث قائمة مزوده."
+                        + " لا يتم تحويل الطلب بصمت إلى النموذج الافتراضي.", req);
     }
 
     private JSONObject hit(String name, boolean enabledOnly) throws JSONException {
@@ -195,73 +276,351 @@ public final class Gateway {
             if (!cfg.providerEnabled(m.optString("provider"))) continue;
             if (seen.add(uid)) out.add(m);
         }
+        if (t.combo != null && out.size() > 1) {
+            String strategy = Resolution.comboStrategy(t.combo);
+            if ("random_fallback".equals(strategy)) {
+                // The primary (first step) is a user contract; only the backups are randomized.
+                JSONObject primary = out.get(0);
+                List<JSONObject> rest = new ArrayList<>(out.subList(1, out.size()));
+                Collections.shuffle(rest);
+                out = new ArrayList<>();
+                out.add(primary);
+                out.addAll(rest);
+            } else if ("round_robin".equals(strategy)) {
+                String cid = t.combo.optString("id", "");
+                int cur;
+                synchronized (rrCursors) {
+                    Integer v = rrCursors.get(cid);
+                    cur = v == null ? 0 : v;
+                    rrCursors.put(cid, cur + 1);
+                }
+                int shift = ((cur % out.size()) + out.size()) % out.size();
+                List<JSONObject> rot = new ArrayList<>();
+                for (int i = 0; i < out.size(); i++) rot.add(out.get((i + shift) % out.size()));
+                out = rot;
+            }
+        }
         return out;
     }
 
+    /** Round-robin cursors are runtime state; the persisted step order is the contract. */
+    private final Map<String, Integer> rrCursors = new HashMap<>();
+
     // ------------------------------------------------------------ models discovery
 
+    /** One catalog fetch; used by the manual refresh endpoint and by tests. */
     public JSONObject fetchModels(JSONObject p) throws Exception {
-        String url = Upstream.modelsUrl(p);
+        return fetchCatalog(p);
+    }
+
+    private static final int MAX_PAGES = 100;
+
+    /**
+     * Fetches the provider catalog, following pagination when the provider offers it:
+     * Anthropic-style {@code has_more}/{@code last_id} cursors ({@code after_id} param),
+     * {@code next_page}/{@code nextPage} page numbers, or — as a last resort — the last
+     * item id as cursor. Stops when has_more disappears, a page is empty, or the cursor
+     * stops advancing; it never spins and never deletes existing models.
+     */
+    private JSONObject fetchCatalog(JSONObject p) throws Exception {
+        long t0 = System.currentTimeMillis();
+        String base = Upstream.modelsUrl(p);
         JSONObject h = Upstream.headers(cfg, p);
         h.put("accept", "application/json");
-        Object resp = up.getAny(url, h, 30000, p);
-        JSONArray arr = new JSONArray();
-        if (resp instanceof JSONArray) arr = (JSONArray) resp;
-        else if (resp instanceof JSONObject) {
-            JSONObject j = (JSONObject) resp;
-            if (j.optJSONArray("data") != null) arr = j.getJSONArray("data");
-            else if (j.optJSONArray("models") != null) arr = j.getJSONArray("models");
-        }
-        int added = 0, total = 0;
-        for (int i = 0; i < arr.length(); i++) {
-            Object xo = arr.opt(i);
-            JSONObject x;
-            if (xo instanceof String) {
-                x = new JSONObject();
-                x.put("id", xo);
-            } else if (xo instanceof JSONObject) x = (JSONObject) xo;
-            else continue;
-            String id = x.optString("id", "");
-            if (id.isEmpty()) id = x.optString("name", "");
-            if (id.isEmpty()) id = x.optString("model", "");
-            if (id.isEmpty()) continue;
-            total++;
-            JSONObject meta = new JSONObject();
-            long ctx = x.optLong("context_length", 0);
-            if (ctx == 0) ctx = x.optLong("context_window", 0);
-            if (ctx == 0) ctx = x.optLong("max_model_len", 0);
-            JSONObject top = x.optJSONObject("top_provider");
-            if (top != null && ctx == 0) ctx = top.optLong("context_length", 0);
-            if (ctx > 0) meta.put("ctx", ctx);
-            JSONObject pricing = x.optJSONObject("pricing");
-            if (pricing != null && pricing.has("prompt")) {
-                double pi = pricing.optDouble("prompt", 0) * 1e6;
-                double po = pricing.optDouble("completion", 0) * 1e6;
-                if (isFinite(pi) && isFinite(po)) {
-                    JSONObject pr = new JSONObject();
-                    pr.put("in", Math.round(pi * 10000d) / 10000d);
-                    pr.put("out", Math.round(po * 10000d) / 10000d);
-                    meta.put("price", pr);
+        int added = 0, updated = 0, total = 0, pages = 0;
+        String afterId = "";
+        int page = 0;
+        java.util.Set<String> seenCursors = new java.util.HashSet<>();
+        while (pages < MAX_PAGES) {
+            String url = base;
+            if (!afterId.isEmpty()) url += (url.indexOf('?') >= 0 ? "&" : "?") + "after_id=" + urlEncode(afterId);
+            else if (page > 1) url += (url.indexOf('?') >= 0 ? "&" : "?") + "page=" + page;
+            Object resp = up.getAny(url, h, 30000, p);
+            pages++;
+            JSONArray arr = new JSONArray();
+            boolean hasMore = false;
+            String lastId = "";
+            int nextPage = 0;
+            if (resp instanceof JSONArray) arr = (JSONArray) resp;
+            else if (resp instanceof JSONObject) {
+                JSONObject j = (JSONObject) resp;
+                if (j.optJSONArray("data") != null) arr = j.getJSONArray("data");
+                else if (j.optJSONArray("models") != null) arr = j.getJSONArray("models");
+                hasMore = j.optBoolean("has_more", false);
+                lastId = j.optString("last_id", "");
+                nextPage = j.optInt("next_page", 0);
+                if (nextPage == 0) nextPage = j.optInt("nextPage", 0);
+            }
+            String lastItemId = "";
+            for (int i = 0; i < arr.length(); i++) {
+                Object xo = arr.opt(i);
+                JSONObject x;
+                if (xo instanceof String) {
+                    x = new JSONObject();
+                    x.put("id", xo);
+                } else if (xo instanceof JSONObject) x = (JSONObject) xo;
+                else continue;
+                String id = x.optString("id", "");
+                if (id.isEmpty()) id = x.optString("name", "");
+                if (id.isEmpty()) id = x.optString("model", "");
+                if (id.isEmpty()) continue;
+                total++;
+                lastItemId = id;
+                JSONObject meta = new JSONObject();
+                long ctx = x.optLong("context_length", 0);
+                if (ctx == 0) ctx = x.optLong("context_window", 0);
+                if (ctx == 0) ctx = x.optLong("max_model_len", 0);
+                JSONObject top = x.optJSONObject("top_provider");
+                if (top != null && ctx == 0) ctx = top.optLong("context_length", 0);
+                if (ctx > 0) meta.put("ctx", ctx);
+                JSONObject pricing = x.optJSONObject("pricing");
+                if (pricing != null && pricing.has("prompt")) {
+                    double pi = pricing.optDouble("prompt", 0) * 1e6;
+                    double po = pricing.optDouble("completion", 0) * 1e6;
+                    if (isFinite(pi) && isFinite(po)) {
+                        JSONObject pr = new JSONObject();
+                        pr.put("in", Math.round(pi * 10000d) / 10000d);
+                        pr.put("out", Math.round(po * 10000d) / 10000d);
+                        meta.put("price", pr);
+                    }
                 }
+                JSONObject arch = x.optJSONObject("architecture");
+                JSONArray im = arch == null ? null : arch.optJSONArray("input_modalities");
+                if (im != null) for (int k = 0; k < im.length(); k++) {
+                    String modality = im.optString(k).toLowerCase(Locale.ROOT);
+                    if ("image".equals(modality)) meta.put("vl", true);
+                    else if ("audio".equals(modality)) meta.put("audio", true);
+                    else if ("video".equals(modality)) meta.put("video", true);
+                }
+                if (x.optBoolean("reasoning", false)) meta.put("reasoning", true);
+                JSONArray sp = x.optJSONArray("supported_parameters");
+                if (sp != null) for (int k = 0; k < sp.length(); k++) {
+                    if ("reasoning".equals(sp.optString(k))) { meta.put("reasoning", true); break; }
+                }
+                String dn = x.optString("display_name", "");
+                if (dn.isEmpty()) dn = x.optString("displayName", "");
+                if (!dn.isEmpty()) meta.put("displayName", dn);
+                JSONObject m = cfg.addDiscoveredModel(p.optString("id"), id, meta);
+                if (m.optBoolean("_added", false)) added++;
+                if (m.optBoolean("_changed", false)) updated++;
+                m.remove("_added");
+                m.remove("_changed");
             }
-            JSONObject arch = x.optJSONObject("architecture");
-            JSONArray im = arch == null ? null : arch.optJSONArray("input_modalities");
-            if (im != null) for (int k = 0; k < im.length(); k++) {
-                String modality = im.optString(k).toLowerCase(Locale.ROOT);
-                if ("image".equals(modality)) meta.put("vl", true);
-                else if ("audio".equals(modality)) meta.put("audio", true);
-                else if ("video".equals(modality)) meta.put("video", true);
-            }
-            JSONObject m = cfg.addDiscoveredModel(p.optString("id"), id, meta);
-            if (m.optBoolean("_added", false)) added++;
-            m.remove("_added");
+            if (!hasMore || arr.length() == 0) break;
+            String nextCursor;
+            if (!lastId.isEmpty()) nextCursor = "id:" + lastId;
+            else if (nextPage > 0) nextCursor = "page:" + nextPage;
+            else if (!lastItemId.isEmpty()) nextCursor = "id:" + lastItemId;
+            else nextCursor = "";
+            if (nextCursor.isEmpty() || !seenCursors.add(nextCursor)) break;
+            if (nextPage > 0 && lastId.isEmpty()) { page = nextPage; afterId = ""; }
+            else { afterId = lastId.isEmpty() ? lastItemId : lastId; page = 0; }
         }
         cfg.markDirty();
         JSONObject out = new JSONObject();
         out.put("added", added);
+        out.put("updated", updated);
         out.put("total", total);
+        out.put("pages", pages);
+        out.put("ms", System.currentTimeMillis() - t0);
         return out;
     }
+
+    private static String urlEncode(String s) {
+        try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    // ------------------------------------------------------------ /v1/models
+
+    /**
+     * Anthropic-style model listing. Enabled, visible models are listed by their original id
+     * (plus the user alias when set); when discovery aliases are on, every model is also
+     * mirrored under "claude/&lt;provider&gt;/&lt;id&gt;" so non-Claude models pass Claude Code's
+     * /model picker filter (it only lists ids prefixed with claude or anthropic). Hidden and
+     * disabled models are never listed; the alias never replaces the original id sent upstream.
+     */
+    public JSONObject modelsList() throws Exception {
+        JSONArray data = new JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        boolean cc = cfg.settings().optBoolean("ccAliases", true);
+        JSONArray combos = cfg.combos();
+        for (int i = 0; i < combos.length(); i++) {
+            JSONObject c = combos.optJSONObject(i);
+            if (c == null) continue;
+            String name = c.optString("name", "");
+            if (!name.isEmpty()) addModel(data, seen, name, name);
+            if (cc) {
+                String alias = cfg.comboAlias(c);
+                if (alias != null) addModel(data, seen, alias, "Combo: " + name);
+            }
+        }
+        JSONObject models = cfg.models();
+        java.util.Iterator<String> it = models.keys();
+        while (it.hasNext()) {
+            JSONObject m = models.optJSONObject(it.next());
+            if (m == null) continue;
+            if (!m.optBoolean("enabled")) continue;
+            if (m.optBoolean("hidden")) continue;
+            String id = m.optString("id");
+            String alias = m.optString("alias", "");
+            String shown = alias.isEmpty() ? id : alias;
+            addModel(data, seen, id, shown);
+            if (cc) {
+                String disc = cfg.aliasFor(m);
+                if (disc != null) addModel(data, seen, disc, shown + " — " + providerDisplayName(m.optString("provider")));
+            }
+        }
+        if (data.length() == 0) {
+            JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
+            if (def != null) {
+                JSONObject c = def.optJSONObject("combo");
+                JSONObject m = def.optJSONObject("model");
+                if (c != null) addModel(data, seen, c.optString("name"), c.optString("name"));
+                else if (m != null) addModel(data, seen, m.optString("id"),
+                        m.optString("alias").isEmpty() ? m.optString("id") : m.optString("alias"));
+            }
+        }
+        JSONObject out = new JSONObject();
+        out.put("data", data);
+        out.put("has_more", false);
+        out.put("first_id", data.length() > 0 ? data.getJSONObject(0).optString("id") : JSONObject.NULL);
+        out.put("last_id", data.length() > 0 ? data.getJSONObject(data.length() - 1).optString("id") : JSONObject.NULL);
+        return out;
+    }
+
+    private static void addModel(JSONArray data, java.util.Set<String> seen, String id, String displayName) throws Exception {
+        if (id == null || id.isEmpty() || !seen.add(id)) return;
+        JSONObject o = new JSONObject();
+        o.put("type", "model");
+        o.put("id", id);
+        o.put("display_name", displayName == null || displayName.isEmpty() ? id : displayName);
+        o.put("created_at", "2025-01-01T00:00:00Z");
+        data.put(o);
+    }
+
+    private String providerDisplayName(String pid) {
+        try {
+            JSONObject p = cfg.provider(pid);
+            if (p != null && !p.optString("name").isEmpty()) return p.optString("name");
+        } catch (Exception ignored) {
+        }
+        return pid;
+    }
+
+    // ------------------------------------------------------------ catalog sync
+
+    /**
+     * Real connection/auth test plus catalog fetch for one provider. Records {@code lastTest}
+     * and {@code lastSync} on the provider and returns the outcome instead of throwing, so a
+     * failed sync keeps the previous catalog and surfaces the reason.
+     */
+    public JSONObject syncProvider(JSONObject p) {
+        long t0 = System.currentTimeMillis();
+        String id = p == null ? "" : p.optString("id", "");
+        JSONObject result = new JSONObject();
+        try {
+            result.put("at", t0);
+            try {
+                JSONObject r = fetchCatalog(p);
+                result.put("ok", true);
+                result.put("added", r.optInt("added"));
+                result.put("updated", r.optInt("updated"));
+                result.put("total", r.optInt("total"));
+                result.put("pages", r.optInt("pages"));
+                result.put("discovered", cfg.discoveredCount(id));
+                result.put("ms", System.currentTimeMillis() - t0);
+                recordTest(id, true, 200, "اتصال ناجح (" + r.optInt("total", 0) + " نموذج)", System.currentTimeMillis() - t0);
+            } catch (Exception e) {
+                int st = e instanceof HttpError ? ((HttpError) e).status : Util.httpStatusFromMessage(e.getMessage());
+                String msg = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                if (msg.length() > 220) msg = msg.substring(0, 220);
+                result.put("ok", false);
+                result.put("status", st);
+                result.put("kind", Util.errorKind(st, msg));
+                result.put("error", msg);
+                result.put("ms", System.currentTimeMillis() - t0);
+                recordTest(id, false, st, msg, System.currentTimeMillis() - t0);
+            }
+            cfg.setProviderSync(id, result);
+            cfg.markDirty();
+        } catch (Exception ignored) {
+            // Sync metadata is best-effort; it must never break the caller.
+        }
+        return result;
+    }
+
+    private void recordTest(String id, boolean ok, int status, String message, long ms) {
+        try {
+            JSONObject t = new JSONObject();
+            t.put("at", System.currentTimeMillis());
+            t.put("ok", ok);
+            t.put("kind", ok ? "connectivity" : Util.errorKind(status, message));
+            t.put("status", status);
+            t.put("message", message);
+            t.put("ms", ms);
+            cfg.setProviderTest(id, t);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Save-time auto-sync: a real connection test plus catalog fetch in the background,
+     * debounced per provider so rapid edits do not hammer the provider.
+     */
+    public void autoSyncProvider(JSONObject p) {
+        try {
+            if (p == null || !p.optBoolean("enabled", true)) return;
+            if (p.optString("baseUrl", "").isEmpty()) return;
+            String auth = p.optString("auth", "bearer");
+            if (!"none".equals(auth) && cfg.apiKey(p).isEmpty()) return;
+            final String id = p.optString("id");
+            long now = System.currentTimeMillis();
+            synchronized (lastAutoSyncStart) {
+                Long prev = lastAutoSyncStart.get(id);
+                if (prev != null && now - prev < 15_000) return;
+                lastAutoSyncStart.put(id, now);
+            }
+            final JSONObject pp = new JSONObject(p.toString());
+            syncPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    syncProvider(pp);
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Periodic catalog refresh for every eligible provider. Interval 0 (default) = off. */
+    void periodicSync() {
+        try {
+            int intervalMin = cfg.settings().optInt("syncIntervalMin", 0);
+            if (intervalMin <= 0) return;
+            long intervalMs = intervalMin * 60_000L;
+            long now = System.currentTimeMillis();
+            JSONArray providers = cfg.providers();
+            for (int i = 0; i < providers.length(); i++) {
+                JSONObject p = providers.optJSONObject(i);
+                if (p == null || !p.optBoolean("enabled", true)) continue;
+                if (p.optString("baseUrl", "").isEmpty()) continue;
+                String auth = p.optString("auth", "bearer");
+                if (!"none".equals(auth) && cfg.apiKey(p).isEmpty()) continue;
+                JSONObject ls = p.optJSONObject("lastSync");
+                if (ls != null && now - ls.optLong("at", 0) < intervalMs) continue;
+                final JSONObject pp = new JSONObject(p.toString());
+                syncPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        syncProvider(pp);
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+            // A sync tick must never kill the scheduler.
+        }
+    }
+
+    private final Map<String, Long> lastAutoSyncStart = new HashMap<>();
 
     private static boolean isFinite(double d) {
         return !Double.isNaN(d) && !Double.isInfinite(d);
@@ -286,36 +645,38 @@ public final class Gateway {
             boolean hasImages = body.toString().contains("\"type\":\"image\"");
             log.kind(operationId, body.optBoolean("stream", false), hasTools, hasImages);
         }
+        Map<String, String> gh = cors();
+        gh.put("x-gateway-request-id", operationId);
         try {
-            Target tgt;
+            Resolution res;
             try {
-                tgt = findTarget(body.optString("model", ""));
+                res = resolve(body.optString("model", ""));
             } catch (Exception e) {
                 log.complete(operationId, 500, System.currentTimeMillis() - t0,
                         "target resolution: " + Util.redact(String.valueOf(e.getMessage())), 0, 0, 0);
-                ex.sendJson(500, Util.errObj("تعذر تحديد النموذج المطلوب.", "api_error"), cors());
+                ex.sendJson(500, Util.errObj("تعذر تحديد النموذج المطلوب.", "api_error"), gh);
                 return;
             }
-            if (tgt == null) {
-                log.complete(operationId, 400, System.currentTimeMillis() - t0,
-                        "لا توجد نماذج متاحة للاختيار", 0, 0, 0);
-                ex.sendJson(400, Util.errObj("لا توجد نماذج. افتح لوحة التحكم وأضف مزوداً.", "invalid_request_error"), cors());
+            if (res.target == null) {
+                log.complete(operationId, res.errorStatus, System.currentTimeMillis() - t0, res.errorText, 0, 0, 0);
+                ex.sendJson(res.errorStatus, Util.errObj(res.errorText, res.errorType), gh);
                 return;
             }
-            handleResolvedMessage(ex, body, tgt, t0, operationId);
+            log.resolution(operationId, res);
+            handleResolvedMessage(ex, body, res.target, t0, operationId, gh);
         } catch (Exception e) {
             if (log.isActive(operationId)) {
                 String note = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 log.complete(operationId, 529, System.currentTimeMillis() - t0, note, 0, 0, 0);
             }
-            if (!ex.responded()) sendErr(ex, error(529, abortOrMessage(e), null, 0));
+            if (!ex.responded()) sendErr(ex, error(529, abortOrMessage(e), null, 0), gh);
         } finally {
             log.finish(operationId);
         }
     }
 
     private void handleResolvedMessage(Exchange ex, JSONObject body, Target tgt,
-                                       long t0, String operationId) throws Exception {
+                                       long t0, String operationId, Map<String, String> gh) throws Exception {
         JSONObject sg = null;
         JSONArray sgs = body.optJSONArray("safeguards");
         if (sgs != null) for (int i = 0; i < sgs.length(); i++) {
@@ -334,13 +695,13 @@ public final class Gateway {
             JSONObject er = error(529, abortOrMessage(e), null, 0);
             cfg.usage(null, 0, 0, true);
             log.complete(operationId, 529, System.currentTimeMillis() - t0, er.optString("text"), 0, 0, 0);
-            sendErr(ex, er);
+            sendErr(ex, er, gh);
             return;
         }
         if (u.error != null) {
             cfg.usage(u.error.optJSONObject("model"), 0, 0, true);
             addLogError(tgt, u.error, t0, operationId);
-            sendErr(ex, u.error);
+            sendErr(ex, u.error, gh);
             return;
         }
         Upstream.Call call = u.call;
@@ -349,9 +710,11 @@ public final class Gateway {
         if (provider == null) {
             call.release();
             log.complete(operationId, 529, System.currentTimeMillis() - t0, "provider missing", 0, 0, 0);
-            sendErr(ex, error(529, "provider missing", um, 0));
+            sendErr(ex, error(529, "provider missing", um, 0), gh);
             return;
         }
+        // The model that actually executed the request: provider id + the original upstream model id.
+        gh.put("x-gateway-routed-via", um.optString("provider", "") + "/" + um.optString("id", ""));
         String name = um.optString("alias", um.optString("id"));
         String reqName = body.optString("model", name);
         if (reqName.isEmpty()) reqName = name;
@@ -367,7 +730,7 @@ public final class Gateway {
                     call.release();
                     markFail(um, 529, "bad json");
                     log.complete(operationId, 529, System.currentTimeMillis() - t0, "upstream returned invalid JSON", 0, 0, 0);
-                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0));
+                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0), gh);
                     return;
                 }
                 call.release();
@@ -377,16 +740,16 @@ public final class Gateway {
                 fin(um, name, (int) (j.optJSONObject("usage") == null ? est : j.getJSONObject("usage").optLong("input_tokens", est)),
                         (int) (j.optJSONObject("usage") == null ? 0 : j.getJSONObject("usage").optLong("output_tokens", 0)),
                         "anthropic", started, operationId);
-                ex.sendJson(200, j, cors());
+                ex.sendJson(200, j, gh);
                 return;
             }
             if (sg != null) {
-                passStreamSG(call, ex, body, sg, um, abort, idleMs);
+                passStreamSG(call, ex, body, sg, um, abort, idleMs, gh);
                 call.release();
                 fin(um, name, est, 0, "anthropic stream", started, operationId);
                 return;
             }
-            boolean stalled = passthrough(call, ex, abort, idleMs);
+            boolean stalled = passthrough(call, ex, abort, idleMs, gh);
             call.release();
             if (stalled) markFail(um, 529, "stalled");
             fin(um, name, est, 0, "anthropic stream", started, operationId);
@@ -401,7 +764,7 @@ public final class Gateway {
                 call.release();
                 markFail(um, 529, "bad json");
                 log.complete(operationId, 529, System.currentTimeMillis() - t0, "upstream returned invalid JSON", 0, 0, 0);
-                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0));
+                sendErr(ex, error(529, "upstream returned invalid JSON", um, 0), gh);
                 return;
             }
             call.release();
@@ -412,9 +775,9 @@ public final class Gateway {
                     (int) (msg.optJSONObject("usage") == null ? 0 : msg.getJSONObject("usage").optLong("output_tokens", 0)),
                     call.emulated ? "emulated tools" : ("tool_use".equals(msg.optString("stop_reason")) ? "tool_use" : "text"), started, operationId);
             if (!stream) {
-                ex.sendJson(200, msg, cors());
+                ex.sendJson(200, msg, gh);
             } else {
-                Sse sse = ex.sse(cors());
+                Sse sse = ex.sse(gh);
                 Translate.writeSSE(sse, msg);
                 sse.end();
             }
@@ -429,7 +792,7 @@ public final class Gateway {
                 return safeguardFor(body, sgRef, blocks, um, abort);
             }
         };
-        Sse sse = ex.sse(cors());
+        Sse sse = ex.sse(gh);
         log.markStreaming(operationId);
         JSONObject out = streamOpenAI(call, sse, reqName, abort, idleMs, back, sgFn, um);
         call.release();
@@ -473,6 +836,12 @@ public final class Gateway {
 
     private UpResult upstream(Target tgt, JSONObject b, boolean stream, Upstream.Abort abort, int est, String operationId) throws Exception {
         List<JSONObject> chain = chainFor(tgt);
+        if (tgt.model != null && !tgt.model.optBoolean("enabled", false)) {
+            // An explicitly requested but disabled model must say so, not fail as "no route".
+            UpResult r = new UpResult();
+            r.error = error(409, "النموذج المطلوب معطّل. فعّله من صفحة النماذج أو اختر نموذجاً آخر.", tgt.model, 0);
+            return r;
+        }
         boolean blocked = cfg.overBudget();
         List<JSONObject> cands = new ArrayList<>();
         for (JSONObject m : chain) {
@@ -638,11 +1007,11 @@ public final class Gateway {
         return label + (status > 0 ? " (" + status + ")" : "") + (t.isEmpty() ? "" : ": " + t);
     }
 
-    private void sendErr(Exchange ex, JSONObject er) throws Exception {
+    private void sendErr(Exchange ex, JSONObject er, Map<String, String> gh) throws Exception {
         int st = er.optInt("status", 529);
         if (st == 502 || st == 504 || st == 408 || st == 0) st = 529;
         String type = Util.errorType(st);
-        Map<String, String> h = cors();
+        Map<String, String> h = new HashMap<>(gh);
         if (er.optLong("retryAfter", 0) > 0) h.put("retry-after", String.valueOf(er.optLong("retryAfter")));
         String msg = er.optString("text", "");
         try {
@@ -764,8 +1133,9 @@ public final class Gateway {
 
     // ------------------------------------------------------------ anthropic passthrough
 
-    private boolean passthrough(Upstream.Call call, Exchange ex, Upstream.Abort abort, int idleMs) throws Exception {
-        Sse sse = ex.sse(cors());
+    private boolean passthrough(Upstream.Call call, Exchange ex, Upstream.Abort abort, int idleMs,
+                                Map<String, String> gh) throws Exception {
+        Sse sse = ex.sse(gh);
         boolean stalled = false;
         byte[] buf = new byte[8192];
         int n;
@@ -1238,8 +1608,8 @@ public final class Gateway {
     }
 
     private void passStreamSG(Upstream.Call call, Exchange ex, JSONObject body, JSONObject sg, JSONObject um,
-                              Upstream.Abort abort, int idleMs) throws Exception {
-        Sse sse = ex.sse(cors());
+                              Upstream.Abort abort, int idleMs, Map<String, String> gh) throws Exception {
+        Sse sse = ex.sse(gh);
         BufferedReader rd = new BufferedReader(new InputStreamReader(call.in, StandardCharsets.UTF_8), 16384);
         final JSONObject[] held = new JSONObject[1];
         final JSONObject tools = new JSONObject();
@@ -1494,8 +1864,10 @@ public final class Gateway {
                             new java.io.InputStreamReader(call.in, java.nio.charset.StandardCharsets.UTF_8));
                     int events = 0;
                     long firstAt = 0, lastAt = 0;
+                    boolean sawDone = false;
                     String line;
                     while ((line = rd.readLine()) != null) {
+                        if (line.contains("[DONE]") || line.contains("message_stop")) sawDone = true;
                         if (!line.startsWith("data:")) continue;
                         events++;
                         long now = System.currentTimeMillis();
@@ -1505,6 +1877,7 @@ public final class Gateway {
                     boolean got = events >= 2;
                     res.put("ok", got);
                     res.put("events", events);
+                    res.put("done", sawDone);
                     res.put("firstMs", firstAt == 0 ? 0 : firstAt - t0);
                     res.put("lastMs", lastAt == 0 ? 0 : lastAt - t0);
                     res.put("status", call.status);
@@ -1561,6 +1934,10 @@ public final class Gateway {
         } finally {
             if (call != null) call.release();
         }
+        // Classify every failure so the results table can tell capability gaps from
+        // auth/rate/timeout/network/server problems (spec section 5.5).
+        res.put("kind", res.optBoolean("ok", false) ? "" : Util.errorKind(res.optInt("status", 0), res.optString("error", "")));
+        res.put("source", "live");
         res.put("at", System.currentTimeMillis());
         JSONObject test = m.optJSONObject("test");
         if (test == null) { test = new JSONObject(); m.put("test", test); }

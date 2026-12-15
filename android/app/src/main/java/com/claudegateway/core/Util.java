@@ -19,13 +19,23 @@ import java.util.regex.Pattern;
 public final class Util {
     private Util() {}
 
-    public static final String VERSION = "3.1.0";
+    public static final String VERSION = "3.2.0";
 
     public static String trimU(String u) {
         if (u == null) return "";
         String s = u.trim();
         while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
         return s;
+    }
+
+    /** Extracts "HTTP 401: ..." style statuses from exception messages; 0 when absent. */
+    public static int httpStatusFromMessage(String msg) {
+        if (msg == null) return 0;
+        Matcher m = Pattern.compile("HTTP (\\d{3})(?!\\d)").matcher(msg);
+        if (m.find()) {
+            try { return Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+        }
+        return 0;
     }
 
     public static String rid(String prefix) {
@@ -238,6 +248,13 @@ public final class Util {
     public static boolean vlHint(String id) {
         return Pattern.compile("(-vl|vision|vlm|omni|pixtral|llava|neva|vila|paligemma|fuyu|multimodal|gemma-3|llama-4)",
                 Pattern.CASE_INSENSITIVE).matcher(String.valueOf(id == null ? "" : id)).find();
+    }
+
+    /** Declared (never tested) hint that a model reasons: o-series, R1, QwQ, "reasoning", "thinking". */
+    public static boolean reasoningHint(String id) {
+        String s = String.valueOf(id == null ? "" : id).toLowerCase(Locale.ROOT);
+        return Pattern.compile("(^|[^a-z0-9])(o[0-9](mini|preview|pro)?|r1|qwq)([^a-z0-9]|$)|reasoning|reasoner|thinking|sk-1",
+                Pattern.CASE_INSENSITIVE).matcher(s).find();
     }
 
     public static int estimateTokens(JSONObject b) {

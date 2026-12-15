@@ -19,6 +19,13 @@ small,.mut{color:var(--mut);font-size:12px}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{white-space:nowrap;background:#262626;color:#ccc;border:0;border-radius:16px;padding:6px 10px;font-size:12px}
 .tabs button.on{background:var(--acc);color:#fff}
+.bnav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:900px;background:#1a1a1a;border-top:1px solid var(--line);display:flex;z-index:30;padding-bottom:env(safe-area-inset-bottom)}
+.bnav button{flex:1;background:none;color:#9a9a9a;border-radius:0;margin:0;padding:7px 2px 9px;font-size:10px;display:flex;flex-direction:column;align-items:center;gap:3px;min-height:54px}
+.bnav button.on{color:var(--acc2);background:#242424}
+.bnav .ic{font-size:17px;line-height:1}
+.sheet{position:fixed;inset:0;background:#000a;z-index:40;display:flex;align-items:flex-end;justify-content:center}
+.sheet .inner{background:var(--card);width:100%;max-width:900px;border-radius:16px 16px 0 0;padding:12px;display:flex;flex-wrap:wrap;gap:6px}
+.sheet .inner button{flex:1 1 40%;min-width:130px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
 .card.tight{padding:8px 10px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:4px 0}
@@ -46,7 +53,7 @@ pre{white-space:pre-wrap;word-break:break-all;padding:10px;max-height:320px;over
 .b.wn{background:var(--warnbg);color:var(--warn)}
 .er{font-size:11px;color:#d89;direction:ltr;text-align:left;word-break:break-all;margin-top:2px}
 .det{background:var(--card2);border-radius:8px;padding:8px;margin:6px 0;border:1px solid var(--line2)}
-.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--acc);color:#fff;padding:9px 18px;border-radius:20px;display:none;z-index:99;max-width:90%;text-align:center;box-shadow:0 4px 18px #0008}
+.toast{position:fixed;bottom:70px;left:50%;transform:translateX(-50%);background:var(--acc);color:#fff;padding:9px 18px;border-radius:20px;display:none;z-index:99;max-width:90%;text-align:center;box-shadow:0 4px 18px #0008}
 .tblwrap{overflow-x:auto;border:1px solid var(--line2);border-radius:8px}
 table{border-collapse:collapse;width:100%;font-size:12px;min-width:520px}
 th,td{padding:7px 8px;border-bottom:1px solid var(--line2);text-align:right;white-space:nowrap}
@@ -68,8 +75,8 @@ tr:last-child td{border-bottom:0}
 </head>
 <body>
 <h1>🚪 Claude Gateway <small id="ver"></small></h1>
-<div class="tabs" id="tabs"></div>
 <div id="main"></div>
+<div class="bnav" id="bnav"></div>
 <div id="toast" class="toast"></div>
 <script>
 "use strict";
@@ -142,13 +149,13 @@ function fmtMs(ms) { return !ms ? "—" : (ms >= 1000 ? (ms / 1000).toFixed(1) +
 function fmtCost(n) { return "$" + (Number(n || 0)).toFixed(4); }
 function mname(m) { return m.alias || m.id; }
 var S = null, TAB = "conn", EDM = null, EDC = null, EDITP = null, PROMPT = null,
-    TESTS = { stop: false, running: false }, OPS_TIMER = null;
+    TC_POLL = null, OPS_TIMER = null;
 var TABS = [
   ["conn", "🔌 الربط"], ["prov", "🌐 المزودون"], ["models", "🧩 النماذج"], ["combo", "🔀 المسارات"],
-  ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"], ["backup", "💾 النسخ"],
-  ["set", "⚙️ الإعدادات"], ["diag", "🩺 التشخيص"]
+  ["cc", "🤖 Claude Code"], ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"],
+  ["backup", "💾 النسخ"], ["set", "⚙️ الإعدادات"], ["diag", "🩺 التشخيص"]
 ];
-var VIS = { q: "", prov: "", kind: "chat", working: false, hideFailed: false, showHidden: false, capability: "all", selected: {}, limit: 60 };
+var VIS = { q: "", prov: "", kind: "chat", working: false, hideFailed: false, showHidden: false, capability: "all", enabled: "all", fav: false, sort: "default", selected: {}, limit: 60 };
 var PRESETS = [
   { n: "NVIDIA Build", t: "openai", u: "https://integrate.api.nvidia.com/v1", r: 40 },
   { n: "OpenRouter", t: "openai", u: "https://openrouter.ai/api/v1", r: 20 },
@@ -222,22 +229,74 @@ async function load() {
     return;
   }
   S = r;
-  $("ver").textContent = "v" + S.version;
+  $("ver").textContent = "v" + S.version + (S.persistencePending ? " ⚠️" : "");
+  await loadUiState();
   draw();
 }
+/* ---- Persistent UI state (filters, sort, selection): server-side, survives restarts ---- */
+var UI_LOADED = false, UI_SAVE_TIMER = null;
+async function loadUiState() {
+  if (UI_LOADED) return;
+  UI_LOADED = true;
+  var r = await get("/api/ui-state");
+  if (!r || r.error) return;
+  ["q", "prov", "kind", "capability", "enabled", "sort"].forEach(function (k) {
+    if (typeof r[k] === "string" && r[k] !== "") VIS[k] = r[k];
+  });
+  ["working", "hideFailed", "showHidden", "fav"].forEach(function (k) {
+    if (typeof r[k] === "boolean") VIS[k] = r[k];
+  });
+  if (typeof r.limit === "number" && r.limit >= 10) VIS.limit = r.limit;
+  if (r.selected && typeof r.selected === "object") VIS.selected = r.selected;
+}
+function saveUiState() {
+  if (UI_SAVE_TIMER) clearTimeout(UI_SAVE_TIMER);
+  UI_SAVE_TIMER = setTimeout(function () {
+    UI_SAVE_TIMER = null;
+    post("/api/ui-state", {
+      q: VIS.q, prov: VIS.prov, kind: VIS.kind, capability: VIS.capability,
+      enabled: VIS.enabled, fav: VIS.fav, sort: VIS.sort, limit: VIS.limit,
+      working: VIS.working, hideFailed: VIS.hideFailed, showHidden: VIS.showHidden,
+      selected: VIS.selected
+    });
+  }, 800);
+}
+var PRIMARY_TABS = ["conn", "prov", "models", "test", "cc"];
 function draw() {
   if (!S) return;
   if (OPS_TIMER) { clearInterval(OPS_TIMER); OPS_TIMER = null; }
-  var t = $("tabs");
-  t.textContent = "";
-  TABS.forEach(function (x) {
-    t.appendChild(h("button", { type: "button", class: x[0] === TAB ? "on" : "", onclick: function () { TAB = x[0]; EDM = null; EDC = null; EDITP = null; draw(); } }, x[1]));
-  });
+  if (LOG_LIVE_TIMER) { clearInterval(LOG_LIVE_TIMER); LOG_LIVE_TIMER = null; }
+  renderBnav();
   var m = $("main");
   m.textContent = "";
-  ({ conn: tConn, prov: tProv, models: tModels, combo: tCombo, prompt: tPrompt, test: tTest, log: tLog, backup: tBackup, set: tSet, diag: tDiag })[TAB](m);
+  ({ conn: tConn, prov: tProv, models: tModels, combo: tCombo, cc: tCC, prompt: tPrompt, test: tTest, log: tLog, backup: tBackup, set: tSet, diag: tDiag })[TAB](m);
   window.scrollTo(0, 0);
 }
+function goTab(id) { TAB = id; EDM = null; EDC = null; EDITP = null; closeSheet(); draw(); }
+function renderBnav() {
+  var bar = $("bnav");
+  if (!bar) return;
+  bar.textContent = "";
+  TABS.forEach(function (x) {
+    if (PRIMARY_TABS.indexOf(x[0]) < 0) return;
+    var sp = x[1].indexOf(" ");
+    bar.appendChild(h("button", { type: "button", class: x[0] === TAB ? "on" : "", onclick: function () { goTab(x[0]); } },
+      h("span", { class: "ic", text: x[1].slice(0, sp) }), h("span", { text: x[1].slice(sp + 1) })));
+  });
+  bar.appendChild(h("button", { type: "button", class: PRIMARY_TABS.indexOf(TAB) < 0 ? "on" : "", onclick: openSheet },
+    h("span", { class: "ic", text: "⋯" }), h("span", { text: "المزيد" })));
+}
+function openSheet() {
+  closeSheet();
+  var inner = h("div", { class: "inner" });
+  TABS.forEach(function (x) {
+    if (PRIMARY_TABS.indexOf(x[0]) >= 0) return;
+    inner.appendChild(h("button", { type: "button", class: x[0] === TAB ? "" : "g", onclick: function () { goTab(x[0]); } }, x[1]));
+  });
+  var sheet = h("div", { class: "sheet", id: "sheet", onclick: function (ev) { if (ev.target === sheet) closeSheet(); } }, inner);
+  document.body.appendChild(sheet);
+}
+function closeSheet() { var s = $("sheet"); if (s && s.parentNode) s.parentNode.removeChild(s); }
 
 /* ---------------- 1) الربط ---------------- */
 function tConn(m) {
@@ -299,11 +358,11 @@ function tConn(m) {
     h("p", { class: "sec", text: "Claude Code قد يعرض أسماء Sonnet/Opus/Haiku؛ هذه الخريطة هي التي تحدد النموذج الفعلي في البوابة. سجل الطلبات يعرض الاسمين للمقارنة." }),
     ["haiku", "sonnet", "opus"].map(function (tier) {
       var uid = tierMap[tier] || "";
-      return h("div", { class: "row" }, h("b", { text: tier.toUpperCase() }), h("code", { text: uid ? selLabel(uid) : "غير معيّن — سيُستخدم النموذج الافتراضي" }));
+      return h("div", { class: "row" }, h("b", { text: tier.toUpperCase() }), h("code", { text: uid ? selLabel(uid) : "غير معيّن — طلبات هذه الفئة ستُرفض (model_not_found)" }));
     }),
     h("div", { class: "row" }, h("b", { text: "النموذج الافتراضي" }), h("code", { text: def || "غير محدد" })),
     h("div", { class: "row" }, h("b", { text: "الاحتياطي العام" }), h("code", { text: selLabel(s.fallbackModel) || "غير محدد" })),
-    h("p", { class: "sec", text: S.persistencePending ? "تحذير: توجد تغييرات لم يتم تأكيد حفظها على القرص." : "حالة الحفظ: لا توجد تغييرات معلّقة." })
+    h("p", { class: "sec", text: (S.persistencePending ? "تحذير: توجد تغييرات لم يتم تأكيد حفظها على القرص." : "حالة الحفظ: لا توجد تغييرات معلّقة.") + (health.lastSavedAt ? (" | آخر حفظ: " + new Date(health.lastSavedAt).toLocaleString("ar")) : "") })
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -326,9 +385,9 @@ function tConn(m) {
     h("h2", { text: "ما سيظهر في Claude Code" }),
     h("div", { class: "pillrow" },
       (S.combos || []).map(function (c) { return badge("🔀 " + c.name, "wn"); }).concat(
-        (S.models || []).filter(function (x) { return x.enabled; }).map(function (x) { return badge(mname(x), x.uid === s.defaultModel ? "ok" : ""); })
+        (S.models || []).filter(function (x) { return x.enabled && !x.hidden; }).map(function (x) { return badge(mname(x), x.uid === s.defaultModel ? "ok" : ""); })
       )),
-    h("p", { class: "sec", text: "النماذج غير المفعّلة لا تظهر. فعّلها من تبويب النماذج." })
+    h("p", { class: "sec", text: "النماذج المعطلة والمخفية لا تظهر. القائمة الكاملة والـaliases في تبويب Claude Code." })
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -416,6 +475,10 @@ function tProv(m) {
       paths.length ? h("div", { class: "mut", text: paths.join("  |  ") }) : null,
       p.lastTest && p.lastTest.at ? h("div", { class: "er",
         text: new Date(p.lastTest.at).toLocaleString("ar") + " — " + (p.lastTest.message || "") + (p.lastTest.ms ? " (" + fmtMs(p.lastTest.ms) + ")" : "") }) : null,
+      p.lastSync && p.lastSync.at ? h("div", { class: "mut",
+        text: "مزامنة النماذج: " + new Date(p.lastSync.at).toLocaleString("ar") + (p.lastSync.ok
+          ? (" — جديد: " + (p.lastSync.added || 0) + " | متغيّر: " + (p.lastSync.updated || 0) + " | الإجمالي: " + (p.lastSync.total || 0) + " | مكتشف: " + (p.lastSync.discovered || 0))
+          : (" — فشل: " + String(p.lastSync.error || "").slice(0, 120))) }) : null,
       h("div", null,
         btn("اختبار الاتصال", "g sm", async function () {
           toast("جاري اختبار الاتصال والمصادقة…");
@@ -434,7 +497,7 @@ function tProv(m) {
           var r = await post("/api/provider/fetch", { id: p.id });
           if (r.error) return toast("خطأ: " + String(r.error).slice(0, 120));
           if (r.state) S = r.state;
-          toast("جديد: " + r.added + " من " + r.total);
+          toast("جديد: " + (r.added || 0) + " | متغيّر: " + (r.updated || 0) + " | الإجمالي: " + (r.total || 0) + (r.pages > 1 ? (" | صفحات: " + r.pages) : ""));
           draw();
         }),
         btn("تعديل", "g", function () { EDP = p; draw(); }),
@@ -468,6 +531,10 @@ function providerForm() {
   var msgPath = h("input", { value: e.messagesPath || "", placeholder: "/v1/messages", dir: "ltr" });
   var modPath = h("input", { value: e.modelsPath || "", placeholder: "/models", dir: "ltr" });
   var clearKey = h("input", { type: "checkbox" });
+  var ccAlias = h("select", null,
+    h("option", { value: "", selected: e.ccAlias === undefined || e.ccAlias === null }, "ورا الإعداد العام"),
+    h("option", { value: "true", selected: e.ccAlias === true }, "تفعيل الكشف في Claude Code"),
+    h("option", { value: "false", selected: e.ccAlias === false }, "تعطيل الكشف لهذا المزود"));
   var preset = h("select", { onchange: function () {
     var x = PRESETS[this.value];
     if (!x) return;
@@ -497,6 +564,7 @@ function providerForm() {
         field("مسار النماذج", modPath))),
     h("label", { class: "chk" }, insecure, h("span", { text: "السماح بـ HTTP غير آمن (للشبكة المحلية فقط)" })),
     EDP ? h("label", { class: "chk" }, clearKey, h("span", { text: "مسح المفتاح المحفوظ" })) : null,
+    h("div", { class: "row" }, h("span", { text: "الكشف في Claude Code (Discovery Alias)" }), ccAlias),
     h("div", null,
       btn(EDP ? "حفظ التعديل" : "إضافة المزود", "", async function () {
         var body = {
@@ -505,7 +573,8 @@ function providerForm() {
           rpm: Number(rpm.value || 0), concurrency: Number(conc.value || 4),
           allowInsecure: insecure.checked,
           enabled: EDP ? EDP.enabled !== false : true,
-          chatPath: chatPath.value.trim(), messagesPath: msgPath.value.trim(), modelsPath: modPath.value.trim()
+          chatPath: chatPath.value.trim(), messagesPath: msgPath.value.trim(), modelsPath: modPath.value.trim(),
+          ccAlias: ccAlias.value === "" ? null : (ccAlias.value === "true")
         };
         if (key.value.trim()) body.apiKey = key.value.trim();
         if (clearKey.checked) body.clearKey = true;
@@ -516,6 +585,78 @@ function providerForm() {
       }),
       EDP ? btn("إلغاء", "g", function () { EDP = null; draw(); }) : null)
   );
+}
+
+/* ---------------- Claude Code Integration ---------------- */
+async function tCC(m) {
+  var r = await get("/api/cc/info");
+  if (!r || r.error) { m.appendChild(errorBox("تعذر تحميل معلومات Claude Code: " + apiErr(r))); return; }
+  var s = S.settings;
+
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "🤖 تكامل Claude Code" }),
+    h("div", { class: "row" }, h("span", { text: "Base URL" }), h("code", { text: r.baseUrl, dir: "ltr" }), btn("نسخ", "g sm", function () { copy(r.baseUrl); })),
+    h("div", { class: "row" }, h("span", { text: "Gateway Access Key" }),
+      badge(r.accessKeySet ? "مضبوط — لا يُعرض أبداً" : "غير مضبوط (أي نص يعمل)", r.accessKeySet ? "ok" : "wn")),
+    h("div", { class: "row" }, h("span", { text: "اكتشاف النماذج" }), badge(r.discovery ? "مفعّل" : "معطّل", r.discovery ? "ok" : "wn")),
+    h("div", { class: "row" }, h("span", { text: "النماذج المتوقعة في Claude Code" }), h("b", { text: String(r.expectedCount) })),
+    h("p", { class: "sec", text: "لا تضف /v1 إلى الرابط — Claude Code يضيف مسارات API بنفسه. التطبيق لا يعدّل إعدادات Claude Code على الجهاز تلقائياً (لا يملك هذه الصلاحية): انسخ القيم الجاهزة أدناه إلى settings.json أو متغيرات البيئة." })
+  ));
+
+  var disc = { on: !!r.discovery };
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "Discovery Aliases" }),
+    h("p", { class: "sec", text: "منتقي /model في Claude Code يعرض فقط المعرفات التي تبدأ بـ claude أو anthropic. عند التفعيل يُعرض كل نموذج مفعّل غير مخفي أيضاً تحت المعرف claude/<مزود>/<النموذج>؛ وعند الطلب يُفكّ الاسم ويُرسَل المعرف الأصلي تماماً إلى المزود. لكل مزود ونموذج تجاوزات أدق في بطاقتي المزود والنموذج." }),
+    h("div", { class: "row" },
+      checkboxRow("تفعيل الـaliases عالمياً", r.discovery, function (ev) { disc.on = ev.target.checked; }),
+      btn("حفظ", "g sm", async function () {
+        var rr = await post("/api/settings", { ccAliases: disc.on });
+        if (rr && rr.error) return toast(apiErr(rr));
+        S = rr; toast("تم الحفظ"); draw();
+      })),
+    (r.ccIds || []).length
+      ? h("div", { class: "pillrow" }, r.ccIds.map(function (id) { return badge(id); }))
+      : h("div", { class: "mut", text: "لا توجد نماذج ستظهر في Claude Code بعد. فعّل نماذج أو ارفع Discovery Aliases." })
+  ));
+
+  var tSel = {};
+  ["haiku", "sonnet", "opus"].forEach(function (k) {
+    tSel[k] = h("select", null, modelOptions((s.map || {})[k] || "", "— غير معيّن —", false, true));
+  });
+  var defSel = h("select", null, modelOptions(s.defaultModel || "", "— غير محدد —", false, true));
+  var tierRows = ["haiku", "sonnet", "opus"].map(function (k) {
+    var w = ((r.tiers || {})[k] || {}).wire || "";
+    return h("div", { class: "row" },
+      h("b", { text: k.toUpperCase() }),
+      h("code", { text: w || "(غير معيّن — طلبات هذه الفئة ستُرفض model_not_found)", dir: "ltr" }),
+      w ? btn("نسخ المتغير", "g sm", function () { copy("ANTHROPIC_DEFAULT_" + k.toUpperCase() + "_MODEL=" + w); }) : null);
+  });
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "الفئات (Haiku / Sonnet / Opus) والنموذج الافتراضي" }),
+    h("p", { class: "sec", text: "الأولوية عند حل اسم النموذج: 1) معرف صريح موجود في الكاتالوج 2) خريطة الفئة 3) النموذج الافتراضي — فقط عندما لا يرسل الطلب نموذجاً. اسم مجهول يُرفض بخطأ واضح ولا يحوَّل بصمت إلى الافتراضي. متغيرات ANTHROPIC_DEFAULT_*_MODEL ترسل المعرف مباشرة وتتجاوز الخريطة." }),
+    field("HAIKU", tSel.haiku), field("SONNET", tSel.sonnet), field("OPUS", tSel.opus),
+    field("النموذج الافتراضي", defSel),
+    h("div", null, btn("حفظ الفئات والافتراضي", "g", async function () {
+      var rr = await post("/api/settings", {
+        map: { haiku: tSel.haiku.value, sonnet: tSel.sonnet.value, opus: tSel.opus.value },
+        defaultModel: defSel.value
+      });
+      if (rr && rr.error) return toast(apiErr(rr));
+      S = rr; toast("تم الحفظ"); draw();
+    })),
+    h("div", { class: "sec" }, tierRows)
+  ));
+
+  var full = JSON.stringify({ env: r.env }, null, 2);
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "الإعدادات الجاهزة للنسخ" }),
+    h("p", { class: "sec", text: "الصق الكتلة في مفتاح env داخل settings.json الخاص بـClaude Code، أو صدّر المتغيرات في shell. المفتاح الحقيقي لا يُعرض هنا أبداً: استبدل <your-gateway-access-key> بمفتاح البوابة من الإعدادات، أو بأي نص إذا لم تضبط مفتاحاً. تسري المتغيرات عند بدء Claude Code فقط." }),
+    h("pre", { text: full, dir: "ltr" }),
+    h("div", { class: "row" },
+      btn("نسخ الإعدادات الكاملة", "g", function () { copy(full); }),
+      btn("نسخ Base URL", "g sm", function () { copy(r.baseUrl); }),
+      r.discovery ? btn("نسخ متغير Discovery", "g sm", function () { copy("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1"); }) : null)
+  ));
 }
 
 /* ---------------- 3) النماذج ---------------- */
@@ -536,31 +677,48 @@ function tModels(m) {
   var hideFailed = h("input", { type: "checkbox", checked: VIS.hideFailed, onchange: function () { VIS.hideFailed = this.checked; renderModelList(); } });
   var showHidden = h("input", { type: "checkbox", checked: VIS.showHidden, onchange: function () { VIS.showHidden = this.checked; renderModelList(); } });
   var cap = h("select", { onchange: function () { VIS.capability = this.value; renderModelList(); } },
-    [ ["all", "كل القدرات"], ["healthy", "ناجح نصياً"], ["failed", "فشل نصي معروف"],
+    [ ["all", "كل القدرات"], ["healthy", "ناجح نصياً"], ["failed", "فشل نصي معروف"], ["untested", "غير مختبر نصياً"],
       ["image", "يدعم الصور (مختبر/معلن)"], ["noImage", "لا يدعم الصور (مؤكد)"], ["tools", "يدعم الأدوات"],
       ["noTools", "لا يدعم الأدوات (مؤكد)"], ["stream", "يدعم البث"], ["noStream", "لا يدعم البث (مؤكد)"],
-      ["audio", "يعلن دعم الصوت"], ["video", "يعلن دعم الفيديو"] ]
+      ["audio", "يعلن دعم الصوت"], ["video", "يعلن دعم الفيديو"], ["reasoning", "نماذج تفكير (معلن)"] ]
       .map(function (x) { return h("option", { value: x[0], selected: VIS.capability === x[0] }, x[1]); }));
+  var enF = h("select", { onchange: function () { VIS.enabled = this.value; renderModelList(); } },
+    [["all", "الحالة: الكل"], ["on", "المفعلة فقط"], ["off", "المعطلة فقط"]].map(function (x) {
+      return h("option", { value: x[0], selected: VIS.enabled === x[0] }, x[1]);
+    }));
+  var sortF = h("select", { onchange: function () { VIS.sort = this.value; renderModelList(); } },
+    [["default", "الفرز: مفضلة ثم اسم"], ["name", "الاسم/المعرف"], ["provider", "المزود"],
+     ["status", "الحالة الصحية"], ["latency", "زمن الاستجابة"]].map(function (x) {
+      return h("option", { value: x[0], selected: VIS.sort === x[0] }, x[1]);
+    }));
+  var favF = h("input", { type: "checkbox", checked: VIS.fav, onchange: function () { VIS.fav = this.checked; renderModelList(); } });
 
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "النماذج" }),
     h("p", { class: "sec", text: "بيانات الصوت والفيديو المعروضة مأخوذة من وصف المزود عند توفره، وليست اختبار توافق فعلياً مع رسائل Claude Code. unknown تعني لا توجد بيانات كافية." }),
-    h("div", { class: "grid" }, field("بحث", q), field("المزود", prov), field("النوع", kind), field("القدرات", cap), field("أقصى عدد معروض", limit)),
+    h("div", { class: "grid" }, field("بحث", q), field("المزود", prov), field("النوع", kind), field("القدرات", cap),
+      field("الحالة", enF), field("الفرز", sortF), field("أقصى عدد معروض", limit)),
     h("div", { class: "row" },
       h("label", { class: "chk" }, working, h("span", { text: "الناجح فقط" })),
       h("label", { class: "chk" }, hideFailed, h("span", { text: "إخفاء الفاشل" })),
-      h("label", { class: "chk" }, showHidden, h("span", { text: "إظهار النماذج المخفية" }))),
+      h("label", { class: "chk" }, showHidden, h("span", { text: "إظهار النماذج المخفية" })),
+      h("label", { class: "chk" }, favF, h("span", { text: "المفضلة فقط ★" }))),
     h("div", null,
       btn("تحديد المعروض", "g sm", function () { filteredModels().slice(0, VIS.limit).forEach(function (x) { VIS.selected[x.uid] = true; }); renderModelList(); }),
+      btn("تحديد الكل المفلتر", "g sm", function () { filteredModels().forEach(function (x) { VIS.selected[x.uid] = true; }); renderModelList(); }),
       btn("إلغاء التحديد", "g sm", function () { VIS.selected = {}; renderModelList(); }),
       btn("تفعيل المحدد", "g sm", function () { bulk("enable", selectedUids()); }),
       btn("تعطيل المحدد", "g sm", function () { bulk("disable", selectedUids()); }),
       btn("إخفاء المحدد", "g sm", function () { bulk("hide", selectedUids()); }),
+      btn("إخفاء غير المحدد", "g sm", function () {
+        if (!confirm("سيُخفى كل نموذج غير محدد يطابق الفلاتر الحالية — كل النماذج المطابقة، وليس المعروض فقط. متابعة؟")) return;
+        bulkScoped("hideUnselected", selectedUids());
+      }),
       btn("إظهار المحدد", "g sm", function () { bulk("unhide", selectedUids()); }),
       btn("تمييز المحدد ★", "g sm", function () { bulk("favorite", selectedUids()); }),
       btn("إلغاء تمييز المحدد", "g sm", function () { bulk("unfavorite", selectedUids()); }),
       btn("حذف المحدد", "r sm", function () { if (confirm("حذف النماذج المحددة (" + selectedUids().length + ") نهائياً؟")) bulk("delete", selectedUids()); }),
-      btn("فحص المحدد الشامل", "g sm", function () { runSelectedSuites(); }),
+      btn("فحص المحدد الشامل", "g sm", function () { tcStartWithConfirm("selected", TC_ALL_KINDS, null); }),
       btn("تفعيل الكل", "g sm", function () { bulk("enable"); }),
       btn("تعطيل الكل", "g sm", function () { bulk("disable"); }),
       btn("تفعيل الناجح", "g sm", function () { bulk("enableWorking"); }),
@@ -586,11 +744,15 @@ function filteredModels() {
     if (m.hidden && !VIS.showHidden) return false;
     if (VIS.prov && m.provider !== VIS.prov) return false;
     if (VIS.kind !== "all" && m.kind !== VIS.kind) return false;
+    if (VIS.enabled === "on" && !m.enabled) return false;
+    if (VIS.enabled === "off" && m.enabled) return false;
+    if (VIS.fav && !m.favorite) return false;
     if (VIS.working && !(m.test && m.test.chat && m.test.chat.ok === true)) return false;
     if (VIS.hideFailed && m.test && m.test.chat && m.test.chat.ok === false) return false;
     var caps = m.caps || {}, tests = m.test || {};
     if (VIS.capability === "healthy" && !(tests.chat && tests.chat.ok === true)) return false;
     if (VIS.capability === "failed" && !(tests.chat && tests.chat.ok === false)) return false;
+    if (VIS.capability === "untested" && tests.chat) return false;
     if (VIS.capability === "image" && caps.image !== "yes") return false;
     if (VIS.capability === "noImage" && caps.image !== "no") return false;
     if (VIS.capability === "tools" && caps.tools !== "yes") return false;
@@ -602,12 +764,40 @@ function filteredModels() {
     if (q && (m.uid + " " + m.id + " " + (m.alias || "")).toLowerCase().indexOf(q) < 0) return false;
     return true;
   });
+  var healthRank = { ok: 0, slow: 1, unknown: 2, failed: 3, auth: 4, stopped: 5 };
   rows.sort(function (a, b) {
+    if (VIS.sort === "name") return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+    if (VIS.sort === "provider") {
+      if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
+      return a.id < b.id ? -1 : 1;
+    }
+    if (VIS.sort === "status") {
+      var ra = healthRank[a.health] === undefined ? 2 : healthRank[a.health];
+      var rb = healthRank[b.health] === undefined ? 2 : healthRank[b.health];
+      if (ra !== rb) return ra - rb;
+      return a.id < b.id ? -1 : 1;
+    }
+    if (VIS.sort === "latency") {
+      var la = (a.test && a.test.chat && a.test.chat.ok) ? (a.test.chat.ms || 1e12) : 1e12;
+      var lb = (b.test && b.test.chat && b.test.chat.ok) ? (b.test.chat.ms || 1e12) : 1e12;
+      if (la !== lb) return la - lb;
+      return a.id < b.id ? -1 : 1;
+    }
     if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
     if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
     return a.id < b.id ? -1 : 1;
   });
   return rows;
+}
+async function bulkScoped(action, uids) {
+  var payload = { action: action, uids: uids || [], scope: "all", filters: {
+    provider: VIS.prov || "", kind: VIS.kind || "all", capability: VIS.capability || "all",
+    query: VIS.q || "",
+    enabled: VIS.enabled === "on" ? true : (VIS.enabled === "off" ? false : null)
+  } };
+  var r = await post("/api/model/bulk", payload);
+  if (r.error) return toast(apiErr(r));
+  S = r; toast("تم"); draw();
 }
 function renderModelList() {
   var box = $("mlist");
@@ -626,6 +816,7 @@ function renderModelList() {
     } });
     var pick = h("input", { type: "checkbox", checked: !!VIS.selected[m.uid], onchange: function () {
       if (this.checked) VIS.selected[m.uid] = true; else delete VIS.selected[m.uid];
+      saveUiState();
     } });
     var hidden = h("input", { type: "checkbox", checked: !!m.hidden, onchange: function () {
       updateModel(m.uid, { hidden: this.checked });
@@ -634,6 +825,7 @@ function renderModelList() {
       h("div", { class: "row" },
         h("div", null, h("div", { class: "nm", text: mname(m) }), h("div", { class: "mut", text: provName(m.provider) + " • " + m.kind + " • ctx " + (m.ctx || "?") })),
         healthBadge(m),
+        m.uid === (S.settings || {}).defaultModel ? badge("افتراضي", "ok") : null,
         m.favorite ? badge("مفضّل ★", "ok") : null,
         h("label", { class: "chk" }, pick, h("span", { text: "اختيار" })),
         h("label", { class: "chk" }, on, h("span", { text: "مفعّل للاستخدام" })),
@@ -645,16 +837,18 @@ function renderModelList() {
         badge("بث: " + (caps.stream || "unknown"), caps.stream === "yes" ? "ok" : (caps.stream === "no" ? "no" : "wn")),
         badge("صوت: " + (caps.audio || "unknown"), caps.audio === "yes" ? "ok" : "wn"),
         badge("فيديو: " + (caps.video || "unknown"), caps.video === "yes" ? "ok" : "wn"),
+        badge("تفكير: " + (caps.reasoning || "unknown"), caps.reasoning === "yes" ? "ok" : "wn"),
         m.toolMode && m.toolMode !== "auto" ? badge("tools:" + m.toolMode, "wn") : null,
         m.noImages ? badge("noImages", "wn") : null,
         m.noSystem ? badge("noSystem", "wn") : null,
         m.mergeRoles ? badge("mergeRoles", "wn") : null,
         cool ? badge("مهلة حتى " + new Date(m.cool.until).toLocaleTimeString("ar"), "no") : null),
       cool && m.cool.err ? h("div", { class: "er", text: m.cool.err }) : null,
+      (test && test.chat) ? h("div", { class: "mut", text: "آخر فحص: " + new Date(test.chat.at || test.at || 0).toLocaleString("ar") + " — " + fmtMs(test.chat.ms) + (test.chat.ok ? "" : (" | " + String(test.chat.error || "").slice(0, 90))) }) : null,
       h("div", { class: "mut", text: (m.price && (m.price.in || m.price.out)) ? ("السعر: $" + m.price.in + " / $" + m.price.out + " لكل مليون توكن") : "السعر: غير معروف" }),
       h("div", null,
         btn("نص", "g sm", function () { runTest(m.uid, "chat"); }),
-        btn("شامل", "g sm", function () { runTestSuite(m.uid); }),
+        btn("شامل", "g sm", function () { tcStartWithConfirm(null, TC_ALL_KINDS, [m.uid]); }),
         btn("أدوات", "g sm", function () { runTest(m.uid, "tools"); }),
         btn("صورة", "g sm", function () { runTest(m.uid, "vision"); }),
         btn("بث", "g sm", function () { runTest(m.uid, "stream"); }),
@@ -672,6 +866,7 @@ function renderModelList() {
         }) : null)
     ));
   });
+  saveUiState();
 }
 async function updateModel(uid, patch) {
   var r = await post("/api/model/update", { uid: uid, patch: patch });
@@ -712,6 +907,10 @@ function modelEditor() {
   var noImages = h("input", { type: "checkbox", checked: !!m.noImages });
   var noSystem = h("input", { type: "checkbox", checked: !!m.noSystem });
   var mergeRoles = h("input", { type: "checkbox", checked: !!m.mergeRoles });
+  var ccAlias = h("select", null,
+    h("option", { value: "", selected: m.ccAlias === undefined || m.ccAlias === null }, "ورا الإعداد العام"),
+    h("option", { value: "true", selected: m.ccAlias === true }, "تفعيل"),
+    h("option", { value: "false", selected: m.ccAlias === false }, "تعطيل"));
   return h("div", { class: "card", style: "border-color:#c8643f" },
     h("h2", { text: "تعديل: " + mname(m) }),
     h("div", { class: "grid" },
@@ -720,12 +919,14 @@ function modelEditor() {
     h("label", { class: "chk" }, noImages, h("span", { text: "لا ترسل صوراً (noImages)" })),
     h("label", { class: "chk" }, noSystem, h("span", { text: "دمج رسالة النظام في أول رسالة (noSystem)" })),
     h("label", { class: "chk" }, mergeRoles, h("span", { text: "دمج الأدوار المتتالية (mergeRoles)" })),
+    h("div", { class: "row" }, h("span", { text: "الكشف في Claude Code (Discovery Alias)" }), ccAlias),
     h("div", null,
       btn("حفظ", "", async function () {
         var patch = {
           alias: alias.value, kind: kind.value, ctx: Number(ctx.value || 0),
           price: { in: Number(pin.value || 0), out: Number(pout.value || 0) },
-          toolMode: toolMode.value, noImages: noImages.checked, noSystem: noSystem.checked, mergeRoles: mergeRoles.checked
+          toolMode: toolMode.value, noImages: noImages.checked, noSystem: noSystem.checked, mergeRoles: mergeRoles.checked,
+          ccAlias: ccAlias.value === "" ? null : (ccAlias.value === "true")
         };
         var r = await post("/api/model/update", { uid: m.uid, patch: patch });
         if (r.error) return toast(apiErr(r));
@@ -745,50 +946,58 @@ async function bulk(action, uids) {
   if (r.error) return toast(apiErr(r));
   S = r; toast("تم"); draw();
 }
-async function runTestSuite(uid) {
-  if (TESTS.running) return;
-  TESTS.running = true; TESTS.stop = false;
-  var kinds = ["chat", "tools", "vision", "stream"];
-  var summary = [];
-  for (var i = 0; i < kinds.length; i++) {
-    if (TESTS.stop) break;
-    toast("فحص " + kinds[i] + " للنموذج " + uid);
-    var r = await post("/api/test", { uid: uid, kind: kinds[i] });
-    if (r.model) {
-      var idx = S.models.findIndex(function (x) { return x.uid === uid; });
-      if (idx >= 0) S.models[idx] = r.model;
-      var result = r.model.test && r.model.test[kinds[i]];
-      summary.push(kinds[i] + ":" + (result && result.ok ? "OK" : "FAIL"));
-    } else summary.push(kinds[i] + ":ERROR");
-  }
-  TESTS.running = false;
-  toast("نتيجة الفحص: " + summary.join(" | "));
-  draw();
+var TC_ALL_KINDS = ["chat", "tools", "vision", "stream"];
+function tcModelsFor(scope) {
+  if (scope === "enabled") return (S.models || []).filter(function (x) { return x.enabled; });
+  if (scope === "selected") return (S.models || []).filter(function (x) { return VIS.selected[x.uid]; });
+  return (S.models || []).slice();
 }
-async function runSelectedSuites() {
-  var list = selectedUids().filter(function (uid) { var x = byUid(uid); return x && x.kind === "chat"; });
-  if (!list.length) return toast("حدد نموذج محادثة واحداً على الأقل؛ النماذج الصوتية/الترجمة لا يدعم هذا الفحص حالياً.");
-  if (TESTS.running) return;
-  TESTS.running = true; TESTS.stop = false;
-  var kinds = ["chat", "tools", "vision", "stream"];
-  var total = list.length * kinds.length, done = 0, ok = 0, bad = 0;
-  for (var i = 0; i < list.length; i++) {
-    for (var k = 0; k < kinds.length; k++) {
-      if (TESTS.stop) break;
-      toast("فحص " + (++done) + "/" + total + " — " + kinds[k] + " — " + list[i]);
-      var r = await post("/api/test", { uid: list[i], kind: kinds[k] });
-      if (r.model) {
-        var idx = S.models.findIndex(function (x) { return x.uid === list[i]; });
-        if (idx >= 0) S.models[idx] = r.model;
-        var result = r.model.test && r.model.test[kinds[k]];
-        if (result && result.ok) ok++; else bad++;
-      } else bad++;
-    }
-    if (TESTS.stop) break;
+async function tcQueue(action, scope, kinds, uids) {
+  var body = { action: action };
+  if (scope) body.scope = scope;
+  if (kinds) body.kinds = kinds;
+  if (uids) body.uids = uids;
+  var r = await post("/api/test/queue", body);
+  if (r && r.error) { toast(apiErr(r)); return null; }
+  return r;
+}
+function tcStartWithConfirm(scope, kinds, uids) {
+  var list = uids ? uids.map(function (u) { return byUid(u); }).filter(Boolean) : tcModelsFor(scope);
+  if (!list.length) return toast("لا توجد نماذج في هذا النطاق");
+  var est = list.length * kinds.length;
+  if (!confirm("سيُنفَّذ " + est + " طلب فحص حقيقياً إلى المزود (" + list.length + " نماذج × " + kinds.length + " أنواع).\nقد يستهلك ذلك حصة الـAPI أو التكلفة.\nالطابور يتتابع تلقائياً ولا يتوقف بفشل نموذج واحد. متابعة؟")) return;
+  tcQueue("start", scope, kinds, uids).then(function (r) {
+    if (!r) return;
+    toast("بدأ طابور الفحص");
+    load();
+  });
+}
+function tcRenderProgress(box, r) {
+  box.textContent = "";
+  var total = r.total || 0, done = r.done || 0;
+  var pct = total ? Math.round(done * 100 / total) : 0;
+  var stMap = { running: ["قيد التشغيل", "ok"], stopped: ["موقوف", "wn"], done: ["اكتمل", "ok"], error: ["خطأ", "no"], idle: ["خامل", ""] };
+  var sb = stMap[r.state] || stMap.idle;
+  box.appendChild(h("div", { class: "row" },
+    badge(sb[0], sb[1]),
+    h("b", { text: done + "/" + total }),
+    h("span", { class: "mut", text: "نجح: " + (r.passed || 0) + " | فشل: " + (r.failed || 0) + " | تخطي: " + (r.skipped || 0) })));
+  box.appendChild(h("div", { style: "background:#333;border-radius:6px;height:10px;overflow:hidden" },
+    h("div", { style: "background:#4a9;border-radius:6px;height:10px;width:" + pct + "%" })));
+  if (r.current) {
+    var cm = byUid(r.current);
+    box.appendChild(h("div", { class: "mut", text: "الجاري الآن: " + (cm ? mname(cm) + " [" + provName(cm.provider) + "]" : r.current) + (r.currentKind ? (" — " + r.currentKind) : "") }));
   }
-  TESTS.running = false;
-  toast("انتهى الفحص: نجاح " + ok + " | فشل " + bad);
-  draw();
+  if (r.state === "error" && r.error) box.appendChild(h("div", { class: "er", text: String(r.error).slice(0, 160) }));
+}
+function tcPoll(box) {
+  if (TC_POLL) clearInterval(TC_POLL);
+  TC_POLL = setInterval(async function () {
+    var r = await tcQueue("status");
+    if (!r) { clearInterval(TC_POLL); TC_POLL = null; return; }
+    tcRenderProgress(box, r);
+    if (r.state !== "running") { clearInterval(TC_POLL); TC_POLL = null; load(); }
+  }, 2000);
 }
 
 async function runTest(uid, kind) {
@@ -807,33 +1016,57 @@ async function runTest(uid, kind) {
 }
 
 /* ---------------- 4) المسارات ---------------- */
+function comboStrategyLabel(s) {
+  return s === "random_fallback" ? "أساسي ثابت ثم احتياطي عشوائي" : s === "round_robin" ? "توزيع دوري" : "ترتيب يدوي صارم";
+}
+function comboEffectiveNote(c) {
+  if (c.strategy === "random_fallback") return "الترتيب الفعلي عند التنفيذ: النموذج الأساسي (1) أولاً، ثم الاحتياطية بترتيب عشوائي بدون تكرار داخل الطلب الواحد.";
+  if (c.strategy === "round_robin") return "الترتيب الفعلي عند التنفيذ: يبدأ كل طلب من النموذج التالي في الدورة (المؤشر في الذاكرة؛ الترتيب المحفوظ لا يتغير بعد إعادة التشغيل).";
+  return "الترتيب الفعلي عند التنفيذ: مطابق للترتيب المعروض بالضبط — ينتقل إلى التالي فقط عند فشل السابق.";
+}
 function tCombo(m) {
   (S.combos || []).forEach(function (c) {
     var names = (c.steps || []).map(function (u) { var x = byUid(u); return x ? mname(x) : u; });
     m.appendChild(h("div", { class: "card tight" },
-      h("div", { class: "row" }, h("b", { text: "🔀 " + c.name }), badge(c.strategy === "round" ? "توزيع دوري" : "تبديل عند الفشل", "wn")),
-      h("div", { class: "steps mut" }, names.map(function (n, i) { return h("div", { text: (i + 1) + ". " + n }); })),
+      h("div", { class: "row" }, h("b", { text: "🔀 " + c.name }), badge(comboStrategyLabel(c.strategy), "wn")),
+      h("div", { class: "steps mut" }, names.map(function (n, i) { return h("div", { text: (i + 1) + ". " + n + (i === 0 ? " (أساسي)" : " (احتياطي)") }); })),
+      h("div", { class: "mut", text: comboEffectiveNote(c) }),
       h("div", null,
         btn("تعديل", "g", function () { EDC = c; draw(); }),
         btn("حذف", "r", async function () {
           if (!confirm("حذف المسار " + c.name + "؟")) return;
           var r = await post("/api/combo/delete", { id: c.id });
           if (r.error) return toast(apiErr(r));
-          S = r; EDC = null; draw();
+          S = r; EDC = null; toast("تم الحذف"); draw();
         }))
     ));
   });
-  if (!(S.combos || []).length) m.appendChild(h("div", { class: "card mut", text: "لا يوجد مسار. المسار يجرب عدة نماذج بالترتيب عند الفشل." }));
+  if (!(S.combos || []).length) m.appendChild(h("div", { class: "card mut", text: "لا يوجد مسار. المسار يتيح عدة نماذج مع استراتيجية تبديل عند الفشل." }));
   m.appendChild(comboForm());
 }
 function comboForm() {
-  var e = EDC || { name: "", strategy: "fallback", steps: [] };
+  var e = EDC || { name: "", strategy: "priority_sequential", steps: [] };
   var name = h("input", { value: e.name || "", placeholder: "مثال: قوي ثم احتياطي ثم خفيف" });
+  var strat = h("select", null, [
+    ["priority_sequential", "priority_sequential — الترتيب اليدوي صارم (1 ثم 2 ثم 3)"],
+    ["random_fallback", "random_fallback — النموذج الأساسي أولاً ثم الاحتياطي بترتيب عشوائي"],
+    ["round_robin", "round_robin — توزيع دوري: يبدأ كل طلب من نموذج مختلف"]
+  ].map(function (x) { return h("option", { value: x[0], selected: (e.strategy || "priority_sequential") === x[0] }, x[1]); }));
   var ordered = (e.steps || []).filter(function (uid) { return !!byUid(uid); });
   var addSelect = h("select", null, (S.models || []).filter(function (x) {
     return x.kind === "chat" && ordered.indexOf(x.uid) < 0;
   }).map(function (x) { return h("option", { value: x.uid }, mname(x) + " — " + provName(x.provider)); }));
   var orderBox = h("div");
+  var noteBox = h("div", { class: "mut" });
+  function currentStrategy() { return strat.value || "priority_sequential"; }
+  function refreshNote() { noteBox.textContent = comboEffectiveNote({ strategy: currentStrategy() }); }
+  async function persist() {
+    // Auto-save every edit of an existing route; a brand-new route is saved by the button below.
+    if (!EDC || !ordered.length) return;
+    var r = await post("/api/combo", { id: EDC.id, name: name.value.trim() || EDC.name, strategy: currentStrategy(), steps: ordered.slice() });
+    if (r.error) return toast("خطأ حفظ: " + String(r.error).slice(0, 120));
+    toast("حُفظ التعديل");
+  }
   function renderOrder() {
     orderBox.textContent = "";
     if (!ordered.length) orderBox.appendChild(h("div", { class: "mut", text: "لم تضف نماذج إلى المسار بعد." }));
@@ -841,29 +1074,31 @@ function comboForm() {
       var x = byUid(uid);
       orderBox.appendChild(h("div", { class: "det row" },
         h("b", { text: (i + 1) + ". " + (x ? mname(x) : uid) }),
-        h("span", { class: "mut", text: x ? provName(x.provider) : "" }),
+        h("span", { class: "mut", text: (x ? provName(x.provider) : "") + (i === 0 ? " — أساسي" : "") }),
         h("div", null,
-          btn("↑", "g sm", function () { if (i > 0) { var t = ordered[i - 1]; ordered[i - 1] = ordered[i]; ordered[i] = t; renderOrder(); } }),
-          btn("↓", "g sm", function () { if (i < ordered.length - 1) { var t = ordered[i + 1]; ordered[i + 1] = ordered[i]; ordered[i] = t; renderOrder(); } }),
-          btn("إزالة", "r sm", function () { ordered.splice(i, 1); renderOrder(); }))));
+          btn("↑", "g sm", function () { if (i > 0) { var t = ordered[i - 1]; ordered[i - 1] = ordered[i]; ordered[i] = t; renderOrder(); persist(); } }),
+          btn("↓", "g sm", function () { if (i < ordered.length - 1) { var t = ordered[i + 1]; ordered[i + 1] = ordered[i]; ordered[i] = t; renderOrder(); persist(); } }),
+          btn("إزالة", "r sm", function () { ordered.splice(i, 1); renderOrder(); persist(); }))));
     });
     Array.from(addSelect.options).forEach(function (o) { o.disabled = ordered.indexOf(o.value) >= 0; });
+    refreshNote();
   }
+  strat.onchange = refreshNote;
   renderOrder();
   return h("div", { class: "card" },
     h("h2", { text: EDC ? "تعديل المسار" : "إضافة مسار" }),
     field("اسم المسار", name),
-    h("p", { class: "sec", text: "يتم استخدام النماذج بالترتيب اليدوي. لا يوجد تدوير عشوائي أو round-robin؛ ينتقل إلى التالي فقط عند فشل السابق." }),
-    h("h3", { text: "ترتيب الأولوية: 1 ثم 2 ثم 3…" }), orderBox,
+    field("الاستراتيجية", strat),
+    noteBox,
+    h("h3", { text: "النماذج (1 = الأساسي)" }), orderBox,
     h("div", { class: "row" }, addSelect, btn("إضافة إلى الترتيب", "g", function () {
       var uid = addSelect.value;
-      if (uid && ordered.indexOf(uid) < 0) ordered.push(uid);
-      renderOrder();
+      if (uid && ordered.indexOf(uid) < 0) { ordered.push(uid); renderOrder(); persist(); }
     })),
     h("div", null,
       btn(EDC ? "حفظ التعديل" : "إضافة المسار", "", async function () {
         if (!ordered.length) return toast("أضف نموذجاً واحداً على الأقل");
-        var body = { name: name.value.trim(), strategy: "fallback", steps: ordered.slice() };
+        var body = { name: name.value.trim(), strategy: currentStrategy(), steps: ordered.slice() };
         if (EDC) body.id = EDC.id;
         var r = await post("/api/combo", body);
         if (r.error) return toast("خطأ: " + String(r.error).slice(0, 160));
@@ -938,110 +1173,145 @@ function readPromptDom() {
 }
 
 /* ---------------- 6) الفحص ---------------- */
-function tTest(m) {
+async function tTest(m) {
+  if (TC_POLL) { clearInterval(TC_POLL); TC_POLL = null; }
+  var st = await tcQueue("status");
+
+  var scopeSel = h("select", null, [
+    ["enabled", "النماذج المفعّلة فقط"],
+    ["all", "كل النماذج المكتشفة (مفعّلة ومعطّلة ومخفية)"],
+    ["selected", "النماذج المحددة يدوياً (تبويب النماذج)"]
+  ].map(function (x) { return h("option", { value: x[0] }, x[1]); }));
+  var kindBoxes = {};
+  TC_ALL_KINDS.forEach(function (k) { kindBoxes[k] = h("input", { type: "checkbox", checked: true }); });
+  var prog = h("div", { id: "tc-prog" });
+
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "مركز الاختبار — نتائج حية من المزود الحقيقي" }),
+    h("p", { class: "sec", text: "كل الفحوصات هنا تستدعي المزود فعلياً بالمفاتيح المحفوظة في التطبيق (ليست محاكاة؛ اختبارات CI تستخدم خوادم وهمية ولا تلمس مفاتيحك). الطابور يتتابع لتجنب ضغط الـAPI، وينجو من إغلاق الصفحة أو التطبيق، ويمكن إيقافه واستكماله. كل فشل يُصنَّف: قدرة غير مدعومة / مصادقة / حد طلبات / مهلة / شبكة / خطأ مزود / استجابة غير صالحة — ولا يُصنَّف فشل شبكة أو حد على أنه عدم دعم للقدرة." }),
+    h("div", { class: "grid" }, field("نطاق الفحص", scopeSel)),
+    h("div", { class: "row" },
+      TC_ALL_KINDS.map(function (k) {
+        return h("label", { class: "chk" }, kindBoxes[k], h("span", { text: { chat: "نص", tools: "أدوات", vision: "صورة", stream: "بث" }[k] }));
+      })),
+    h("div", null,
+      btn("تشغيل الفحص", "", function () {
+        var kinds = TC_ALL_KINDS.filter(function (k) { return kindBoxes[k].checked; });
+        if (!kinds.length) return toast("اختر نوع فحص واحد على الأقل");
+        tcStartWithConfirm(scopeSel.value, kinds, null);
+      }),
+      btn("نص فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["chat"], null); }),
+      btn("أدوات فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["tools"], null); }),
+      btn("صور فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["vision"], null); }),
+      btn("بث فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["stream"], null); }),
+      btn("إيقاف", "r sm", async function () { await tcQueue("stop"); toast("سيتوقف الطابور بعد الفحص الجاري"); load(); }),
+      btn("استئناف", "g sm", async function () { var r = await tcQueue("resume"); if (r) { toast("استُؤنف الطابور"); load(); } }),
+      btn("اختبار اتصال المزودين", "g", tcTestProviders),
+      btn("تحديث", "g sm", load))
+  ));
+
+  m.appendChild(h("div", { class: "card" }, h("h2", { text: "التقدم" }), prog));
+  if (st) {
+    tcRenderProgress(prog, st);
+    if (st.state === "running") tcPoll(prog);
+  }
+
   var uid = h("select", null, (S.models || []).filter(function (x) { return x.kind === "chat"; }).map(function (x) {
     return h("option", { value: x.uid }, mname(x) + " [" + provName(x.provider) + "]");
   }));
-  var progress = h("div", { id: "test-progress", class: "mut" });
   m.appendChild(h("div", { class: "card" },
-    h("h2", { text: "فحص القدرات" }),
-    h("p", { class: "sec", text: "الفحص يستدعي المزود فعلياً. النجاح يثبت القدرة، والفشل قد يكون مؤقتاً. unknown تعني غير مختبرة وليست نفياً." }),
+    h("h2", { text: "فحص فردي سريع" }),
     field("النموذج", uid),
     h("div", null,
       btn("فحص نص", "", function () { runTest(uid.value, "chat"); }),
       btn("فحص أدوات", "g", function () { runTest(uid.value, "tools"); }),
       btn("فحص صورة", "g", function () { runTest(uid.value, "vision"); }),
-      btn("فحص بث", "g", function () { runTest(uid.value, "stream"); })),
-    h("hr", { class: "hr" }),
-    h("div", { class: "row" },
-      btn(TESTS.running ? "إيقاف" : "فحص نصي لكل المفعلة", TESTS.running ? "r" : "g", async function () {
-        if (TESTS.running) { TESTS.stop = true; return; }
-        TESTS.running = true; TESTS.stop = false; draw();
-        var list = (S.models || []).filter(function (x) { return x.enabled && x.kind === "chat"; });
-        var ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          if (TESTS.stop) break;
-          var progressNode = $("test-progress");
-          if (progressNode) progressNode.textContent = "(" + (i + 1) + "/" + list.length + ") " + mname(list[i]);
-          var r = await post("/api/test", { uid: list[i].uid, kind: "chat" });
-          if (r.model) {
-            var idx = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
-            if (idx >= 0) S.models[idx] = r.model;
-            if (r.model.test && r.model.test.chat && r.model.test.chat.ok) ok++; else bad++;
-          } else bad++;
-        }
-        TESTS.running = false;
-        var progressNode = $("test-progress");
-        if (progressNode) progressNode.textContent = "انتهى: نجح " + ok + " | فشل " + bad;
-        toast("انتهى الفحص");
-        draw();
-      }),
-      btn("فحص شامل لكل المفعلة", "", async function () {
-        if (TESTS.running) { TESTS.stop = true; return; }
-        TESTS.running = true; TESTS.stop = false; draw();
-        var list = (S.models || []).filter(function (x) { return x.enabled && x.kind === "chat"; });
-        var kinds = ["chat", "tools", "vision", "stream"], total = list.length * kinds.length, done = 0, ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          for (var k = 0; k < kinds.length; k++) {
-            if (TESTS.stop) break;
-            var progressNode = $("test-progress");
-            if (progressNode) progressNode.textContent = "(" + (++done) + "/" + total + ") " + mname(list[i]) + " — " + kinds[k];
-            try {
-              var rr = await post("/api/test", { uid: list[i].uid, kind: kinds[k] });
-              if (rr.model) {
-                var ix = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
-                if (ix >= 0) S.models[ix] = rr.model;
-                var tr = rr.model.test && rr.model.test[kinds[k]];
-                if (tr && tr.ok) ok++; else bad++;
-              } else bad++;
-            } catch (e) { bad++; }
-          }
-          if (TESTS.stop) break;
-        }
-        TESTS.running = false;
-        draw();
-        var progressNode = $("test-progress");
-        if (progressNode) progressNode.textContent = "اكتمل: نجاح " + ok + " | فشل " + bad;
-      }),
-      btn("فحص اتصال المزودين", "g", async function () {
-        var list = S.providers || [];
-        var ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          var pn = $("test-progress");
-          if (pn) pn.textContent = "مزود (" + (i + 1) + "/" + list.length + ") " + list[i].name;
-          try {
-            var rr = await post("/api/provider/test", { id: list[i].id });
-            if (rr.ok) ok++; else bad++;
-          } catch (e) { bad++; }
-        }
-        var end = $("test-progress");
-        if (end) end.textContent = "المزودون: نجح " + ok + " | فشل " + bad;
-        await load();
-      }),
-      btn("تحديث", "g", load)),
-    progress
+      btn("فحص بث", "g", function () { runTest(uid.value, "stream"); }),
+      btn("فحص شامل للنموذج", "g", function () { tcStartWithConfirm(null, TC_ALL_KINDS, [uid.value]); }))
   ));
+
+  var kindLabel = { unsupported: "غير مدعوم", auth: "مصادقة", rate_limit: "حد طلبات", timeout: "مهلة", connection: "شبكة", server: "مزود", context: "سياق", not_found: "غير موجود", invalid_request: "طلب غير صالح", budget: "ميزانية" };
+  var cell = function (t, k) {
+    var z = t ? t[k] : null;
+    if (!z) return h("td", { class: "mut", text: "—" });
+    if (z.ok) return h("td", null, badge("نجح " + fmtMs(z.ms), "ok"));
+    var lab = kindLabel[z.kind] || "فشل";
+    return h("td", null, badge(lab + (z.status ? " (" + z.status + ")" : ""), z.kind === "unsupported" ? "wn" : "no"),
+      z.error ? h("div", { class: "mut", style: "max-width:220px", text: String(z.error).slice(0, 70), dir: "ltr" }) : null);
+  };
+  var exportBox = null;
+  function tcExport() {
+    var rows = (S.models || []).map(function (x) {
+      var t = x.test || {};
+      function pick(k) {
+        var z = t[k];
+        return z ? { ok: !!z.ok, kind: z.kind || "", status: z.status || 0, ms: z.ms || 0, at: z.at || 0, error: String(z.error || "").slice(0, 200) } : null;
+      }
+      return { model: x.id, alias: x.alias || "", provider: provName(x.provider), enabled: !!x.enabled, hidden: !!x.hidden, source: "live-provider", text: pick("chat"), tools: pick("tools"), vision: pick("vision"), stream: pick("stream") };
+    }).filter(function (r) { return r.text || r.tools || r.vision || r.stream; });
+    return JSON.stringify({ exportedAt: new Date().toISOString(), source: "live-provider", results: rows }, null, 1);
+  }
   m.appendChild(h("div", { class: "card" },
-    h("h2", { text: "نتائج الفحص" }),
+    h("h2", { text: "نتائج الفحص (حية من المزود)" }),
     h("div", { class: "tblwrap" }, h("table", null,
-      h("thead", null, h("tr", null, ["النموذج", "نص", "أدوات", "صورة", "بث", "آخر فحص"].map(function (x) { return h("th", { text: x }); }))),
+      h("thead", null, h("tr", null, ["النموذج", "المزود", "نص", "أدوات", "صورة", "بث", "آخر فحص"].map(function (x) { return h("th", { text: x }); }))),
       h("tbody", null, (S.models || []).filter(function (x) { return x.test && Object.keys(x.test).length; }).map(function (x) {
         var t = x.test || {};
-        var cell = function (k) {
-          var z = t[k];
-          if (!z) return h("td", { class: "mut", text: "—" });
-          return h("td", null, badge(z.ok ? "نجح " + fmtMs(z.ms) : "فشل", z.ok ? "ok" : "no"));
-        };
-        return h("tr", null, h("td", { text: mname(x) }), cell("chat"), cell("tools"), cell("vision"), cell("stream"),
-          h("td", { class: "mut", text: t.at ? new Date(t.at).toLocaleString("ar") : "—" }));
-      }))))
+        var authBad = t.chat && t.chat.ok === false && t.chat.kind === "auth";
+        return h("tr", null, h("td", { text: mname(x) }), h("td", { class: "mut", text: provName(x.provider) }),
+          cell(t, "chat"), cell(t, "tools"), cell(t, "vision"), cell(t, "stream"),
+          h("td", null, authBad ? badge("مصادقة فاشلة", "no") : null,
+            h("div", { class: "mut", text: t.at ? new Date(t.at).toLocaleString("ar") : "—" })));
+      })))),
+    h("div", { class: "row" },
+      btn("تصدير النتائج (JSON)", "g", function () {
+        if (exportBox) { exportBox.textContent = ""; exportBox = null; return; }
+        exportBox = h("pre", { text: tcExport(), dir: "ltr", style: "max-height:300px;overflow:auto" });
+        m.appendChild(exportBox);
+        copy(tcExport());
+      }),
+      h("small", { class: "mut", text: "يُنسخ التصدير إلى الحافظة ويظهر هنا. يشمل مصدر كل نتيجة (live-provider) وزمن الفحص والخطأ المصنَّف." }))
   ));
+}
+async function tcTestProviders() {
+  var list = S.providers || [];
+  if (!list.length) return toast("لا يوجد مزودون");
+  var pn = $("tc-prog");
+  var ok = 0, bad = 0;
+  for (var i = 0; i < list.length; i++) {
+    if (pn) pn.textContent = "مزود (" + (i + 1) + "/" + list.length + ") " + list[i].name;
+    try {
+      var rr = await post("/api/provider/test", { id: list[i].id });
+      if (rr.ok) ok++; else bad++;
+    } catch (e) { bad++; }
+  }
+  toast("المزودون: نجح " + ok + " | فشل " + bad);
+  await load();
 }
 
 /* ---------------- 7) السجل ---------------- */
+var LOG_LIVE_TIMER = null;
 function tLog(m) {
   var box = h("div", { id: "logbox", class: "card" });
   var auto = h("input", { type: "checkbox" });
+  var liveBox = h("div", { class: "card" }, h("h2", { text: "الطلبات الجارية لحظياً" }), h("div", { class: "mut", text: "…" }));
+  m.appendChild(liveBox);
+  if (LOG_LIVE_TIMER) clearInterval(LOG_LIVE_TIMER);
+  LOG_LIVE_TIMER = setInterval(async function () {
+    if (TAB !== "log") { clearInterval(LOG_LIVE_TIMER); LOG_LIVE_TIMER = null; return; }
+    var r = await get("/api/ops");
+    if (!r || r.error) return;
+    var act = r.active || [];
+    liveBox.textContent = "";
+    liveBox.appendChild(h("h2", { text: "الطلبات الجارية لحظياً (" + act.length + ")" }));
+    if (!act.length) { liveBox.appendChild(h("div", { class: "mut", text: "لا توجد طلبات جارية." })); return; }
+    act.forEach(function (a) {
+      liveBox.appendChild(h("div", { class: "det row" },
+        h("b", { text: a.model || a.requestedModel || "?" }),
+        h("span", { class: "mut", text: [a.provider || "", a.state || "", (a.attempt || 0) + "/" + (a.totalAttempts || 0), a.stream ? "بث" : ""].filter(Boolean).join(" • ") }),
+        a.fallback && a.fallbackReason ? h("div", { class: "er", text: a.fallbackReason }) : null));
+    });
+  }, 2000);
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "سجل الطلبات" }),
     h("div", { class: "row" },
@@ -1069,7 +1339,7 @@ async function loadLog(box) {
   var log = r.log || [];
   if (!log.length) { box.appendChild(h("div", { class: "mut", text: "لا توجد طلبات بعد." })); return; }
   box.appendChild(h("div", { class: "tblwrap" }, h("table", null,
-    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "المزوّد", "النوع", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
+    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "مصدر الاختيار", "المزوّد", "النوع", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
     h("tbody", null, log.map(function (e) {
       var switched = e.model && e.requestedModel && e.model !== e.requestedModel;
       var attempts = (e.attempts || []).map(function (x) {
@@ -1080,6 +1350,7 @@ async function loadLog(box) {
         h("td", { text: e.t || "" }),
         h("td", { text: e.requestedModel || "—" }),
         h("td", null, h("span", { text: e.model || "—" }), switched ? badge("تم التحويل", "wn") : null),
+        h("td", { class: "mut", dir: "ltr", text: [e.resolutionSource || "", e.tier || "", e.combo ? "combo" : "", e.strategy && e.strategy !== "single" ? e.strategy : ""].filter(Boolean).join(" / ") || "—" }),
         h("td", { text: provName(e.provider) || e.provider || "—" }),
         h("td", null, badge(e.type || (e.stream ? "streaming" : "text"),
           e.type === "tools" ? "ok" : e.type === "images" ? "wn" : "")),
@@ -1204,6 +1475,7 @@ function tSet(m) {
     return h("option", { value: k, selected: s.safeguardMode === k }, k);
   }));
   var sgModel = h("select", null, modelOptions(s.classifierModel || "", "— استخدم haiku ثم النموذج الحالي —", true, false));
+  var syncInt = h("input", { type: "number", value: s.syncIntervalMin || 0, min: 0, max: 10080 });
 
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "النماذج الافتراضية" }),
@@ -1221,7 +1493,8 @@ function tSet(m) {
     h("div", { class: "grid" }, field("منفذ البوابة", port)),
     h("label", { class: "chk" }, wake, h("span", { text: "إبقاء المعالج مستيقظاً في الخلفية (Wake Lock)" })),
     h("p", { class: "sec", text: "تغيير المنفذ يحتاج إعادة تشغيل الخدمة (من الإشعار: إيقاف ثم فتح التطبيق)." }),
-    h("div", { class: "grid" }, field("حد التوكنات الأقصى", maxTok), field("timeout ثانية", timeout), field("خمول البث ثانية", idle), field("إعادة المحاولة", retries))
+    h("div", { class: "grid" }, field("حد التوكنات الأقصى", maxTok), field("timeout ثانية", timeout), field("خمول البث ثانية", idle), field("إعادة المحاولة", retries)),
+    field("تحديث دوري للنماذج من كل المزودين (دقيقة، 0 = معطّل)", syncInt)
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -1248,7 +1521,8 @@ function tSet(m) {
         retries: Number(retries.value || 0), dailyBudgetUsd: Number(budget.value || 0),
         emulateTools: emu.checked, stripImages: stripImg.checked, stripThink: stripThink.checked,
         corsOpen: cors.checked, wakeLock: wake.checked, port: Number(port.value || 4000),
-        safeguardMode: sgMode.value, classifierModel: sgModel.value
+        safeguardMode: sgMode.value, classifierModel: sgModel.value,
+        syncIntervalMin: Number(syncInt.value || 0)
       };
       if (access.value.trim()) body.accessKey = access.value.trim();
       if (clearKey.checked) body.clearAccessKey = true;

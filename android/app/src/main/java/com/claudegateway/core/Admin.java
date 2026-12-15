@@ -109,6 +109,14 @@ public final class Admin {
                 ex.sendJson(200, cfg.diagnostics());
                 return;
             }
+            if ("/api/cc/info".equals(p)) {
+                ex.sendJson(200, ccInfo());
+                return;
+            }
+            if ("/api/ui-state".equals(p)) {
+                ex.sendJson(200, cfg.uiState());
+                return;
+            }
             sendApiError(ex, 404, "not found");
             return;
         }
@@ -150,8 +158,9 @@ public final class Admin {
             return;
         }
         if ("/api/provider".equals(p)) {
+            JSONObject saved;
             try {
-                cfg.upsertProvider(b);
+                saved = cfg.upsertProvider(b);
             } catch (Exception e) {
                 sendApiError(ex, 400, e.getMessage());
                 return;
@@ -159,6 +168,8 @@ public final class Admin {
             cfg.autoDefault();
             cfg.markDirty();
             sendState(ex);
+            // Saving a provider or its key must really connect and pull the catalog (in background).
+            gw.autoSyncProvider(saved);
             return;
         }
         if ("/api/provider/delete".equals(p)) {
@@ -174,13 +185,13 @@ public final class Admin {
                 sendApiError(ex, 404, "مزود غير موجود");
                 return;
             }
-            try {
-                JSONObject r = gw.fetchModels(pr);
-                r.put("state", cfg.publicState(status.running(), status.uptimeSec(), status.port()));
-                ex.sendJson(200, r);
-            } catch (Exception e) {
-                sendApiError(ex, 502, Util.redact(e.getMessage()));
+            JSONObject r = gw.syncProvider(pr);
+            r.put("state", cfg.publicState(status.running(), status.uptimeSec(), status.port()));
+            if (!r.optBoolean("ok", false)) {
+                sendApiError(ex, 502, r.optString("error", "fetch failed"));
+                return;
             }
+            ex.sendJson(200, r);
             return;
         }
         if ("/api/provider/test".equals(p)) {
@@ -199,7 +210,7 @@ public final class Admin {
                 result.put("status", 200);
                 result.put("message", "اتصال ناجح (" + r.optInt("total", 0) + " نموذج)");
             } catch (Exception e) {
-                int status = e instanceof HttpError ? ((HttpError) e).status : 0;
+                int status = e instanceof HttpError ? ((HttpError) e).status : Util.httpStatusFromMessage(e.getMessage());
                 String msg = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 if (msg.length() > 220) msg = msg.substring(0, 220);
                 result.put("ok", false);
@@ -242,7 +253,8 @@ public final class Admin {
             return;
         }
         if ("/api/model/bulk".equals(p)) {
-            cfg.bulkModels(b.optString("action"), b.optJSONArray("uids"));
+            cfg.bulkModelsScoped(b.optString("action"), b.optJSONArray("uids"),
+                    b.optString("scope", ""), b.optJSONObject("filters"));
             cfg.autoDefault();
             cfg.markDirty();
             sendState(ex);
@@ -284,7 +296,26 @@ public final class Admin {
             cfg.markDirty();
             JSONObject r = new JSONObject();
             r.put("model", m);
+            r.put("source", "live");
             ex.sendJson(200, r);
+            return;
+        }
+        if ("/api/ui-state".equals(p)) {
+            cfg.setUiState(b);
+            ex.sendJson(200, ok());
+            return;
+        }
+        if ("/api/test/queue".equals(p)) {
+            try {
+                JSONObject r = gw.testQueue().control(
+                        b.optString("action", "status"),
+                        b.optString("scope", ""),
+                        b.optJSONArray("uids"),
+                        b.optJSONArray("kinds"));
+                ex.sendJson(200, r);
+            } catch (Exception e) {
+                sendApiError(ex, 400, Util.redact(e.getMessage() == null ? "queue error" : e.getMessage()));
+            }
             return;
         }
         if ("/api/settings".equals(p)) {
@@ -389,5 +420,59 @@ public final class Admin {
 
     public String dashboardHtml() throws Exception {
         return dashboard.html(cfg.adminToken());
+    }
+
+    /**
+     * Everything the Claude Code integration page needs. Never contains secrets: the access
+     * key is reported as set/unset only, and the ready-made env block carries a placeholder.
+     */
+    private JSONObject ccInfo() throws Exception {
+        JSONObject o = new JSONObject();
+        String base = "http://127.0.0.1:" + cfg.port();
+        o.put("baseUrl", base);
+        o.put("accessKeySet", !cfg.accessKey().isEmpty());
+        boolean cc = cfg.settings().optBoolean("ccAliases", true);
+        o.put("discovery", cc);
+        // Claude Code's /model picker only lists ids starting with claude or anthropic.
+        JSONArray ccIds = new JSONArray();
+        JSONArray listed = gw.modelsList().getJSONArray("data");
+        for (int i = 0; i < listed.length(); i++) {
+            String id = listed.getJSONObject(i).optString("id");
+            if (id.startsWith("claude") || id.startsWith("anthropic")) ccIds.put(id);
+        }
+        o.put("ccIds", ccIds);
+        o.put("expectedCount", ccIds.length());
+        JSONObject map = cfg.settings().getJSONObject("map");
+        JSONObject tiers = new JSONObject();
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            String sel = map.optString(k, "");
+            JSONObject t = new JSONObject();
+            t.put("sel", sel);
+            t.put("wire", wireId(sel));
+            tiers.put(k, t);
+        }
+        o.put("tiers", tiers);
+        o.put("defaultModel", cfg.settings().optString("defaultModel"));
+        JSONObject env = new JSONObject();
+        env.put("ANTHROPIC_BASE_URL", base);
+        env.put("ANTHROPIC_API_KEY", "<your-gateway-access-key>");
+        if (cc) env.put("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1");
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            String wire = wireId(map.optString(k, ""));
+            if (!wire.isEmpty()) env.put("ANTHROPIC_DEFAULT_" + k.toUpperCase(java.util.Locale.ROOT) + "_MODEL", wire);
+        }
+        o.put("env", env);
+        return o;
+    }
+
+    /** The id Claude Code should send for a selection: original model id, combo name, or "". */
+    private String wireId(String sel) throws Exception {
+        if (sel == null || sel.isEmpty()) return "";
+        if (sel.startsWith("c:")) {
+            JSONObject c = cfg.combo(sel.substring(2));
+            return c == null ? "" : c.optString("name", "");
+        }
+        JSONObject m = cfg.model(sel);
+        return m == null ? "" : m.optString("id", "");
     }
 }

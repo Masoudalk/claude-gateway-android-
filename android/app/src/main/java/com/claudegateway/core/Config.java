@@ -36,6 +36,7 @@ public final class Config {
     private volatile String saveError = "";
     private volatile boolean backupAvailable;
     private volatile String quarantinedPath = "";
+    private volatile long lastSavedAt;
 
     /** Test seam: lets tests simulate a transient read failure without touching the filesystem. */
     interface FileReader {
@@ -79,6 +80,8 @@ public final class Config {
         map.put("sonnet", "");
         map.put("opus", "");
         s.put("map", map);
+        s.put("ccAliases", true);
+        s.put("syncIntervalMin", 0);
         s.put("fallbackModel", "");
         s.put("maxTokensCap", 16384);
         s.put("temperature", "");
@@ -294,6 +297,7 @@ public final class Config {
             h.put("backupAvailable", backupAvailable);
             h.put("quarantined", quarantinedPath);
             h.put("dirty", dirty);
+            h.put("lastSavedAt", lastSavedAt);
         } catch (JSONException ignored) {
         }
         return h;
@@ -346,6 +350,9 @@ public final class Config {
             }
         }
         if (j.has("adminToken")) root.put("adminToken", j.optString("adminToken"));
+        // Runtime state that must survive restarts: an interrupted test run and the user's UI view.
+        if (j.optJSONObject("testState") != null) root.put("testState", j.getJSONObject("testState"));
+        if (j.optJSONObject("uiState") != null) root.put("uiState", j.getJSONObject("uiState"));
         return changed;
     }
 
@@ -385,6 +392,8 @@ public final class Config {
         if (!settings.has("accessKeyEnc")) settings.put("accessKeyEnc", "");
         if (!settings.has("port")) settings.put("port", 4000);
         if (!settings.has("wakeLock")) settings.put("wakeLock", false);
+        if (!settings.has("ccAliases")) settings.put("ccAliases", true);
+        if (!settings.has("syncIntervalMin")) settings.put("syncIntervalMin", 0);
         settings.remove("stripTools");
 
         JSONArray providers = root.optJSONArray("providers");
@@ -448,6 +457,7 @@ public final class Config {
             } else {
                 if (!caps.has("audio")) caps.put("audio", "unknown");
                 if (!caps.has("video")) caps.put("video", "unknown");
+                if (!caps.has("reasoning")) caps.put("reasoning", "unknown");
             }
             JSONObject cool = new JSONObject();
             cool.put("until", 0);
@@ -474,8 +484,10 @@ public final class Config {
                 if (models.has(u)) steps.put(u);
             }
             c.put("steps", steps);
-            // Routing order is user-defined and deterministic; never preserve legacy round-robin state.
-            c.put("strategy", "fallback");
+            // Legacy configs stored "fallback" or nothing: ordered steps mean priority_sequential.
+            String strat = c.optString("strategy", "");
+            if (!"random_fallback".equals(strat) && !"round_robin".equals(strat)) strat = "priority_sequential";
+            c.put("strategy", strat);
             c.remove("rr");
             cleanCombos.put(c);
         }
@@ -543,6 +555,7 @@ public final class Config {
             }
             dirty = false;
             saveError = "";
+            lastSavedAt = System.currentTimeMillis();
         } catch (Exception e) {
             // Keep running with in-memory config; the dashboard shows the failure via health().
             dirty = true;
@@ -552,6 +565,42 @@ public final class Config {
 
     public void saveIfDirty() {
         if (dirty) save();
+    }
+
+    /** Test Center queue state (runtime, persisted with the config, never exported). */
+    public JSONObject testState() throws JSONException {
+        synchronized (lock) {
+            JSONObject st = root.optJSONObject("testState");
+            return st == null ? new JSONObject() : new JSONObject(st.toString());
+        }
+    }
+
+    public void setTestState(JSONObject st) throws JSONException {
+        synchronized (lock) {
+            root.put("testState", st == null ? new JSONObject() : new JSONObject(st.toString()));
+            dirty = true;
+            saveLocked();
+        }
+    }
+
+    /**
+     * UI state (model filters, sort, selection): persisted with the config so navigation,
+     * reloads, force-stop and device restarts never lose the user's view (spec section 10).
+     * Runtime state, never exported.
+     */
+    public JSONObject uiState() throws JSONException {
+        synchronized (lock) {
+            JSONObject st = root.optJSONObject("uiState");
+            return st == null ? new JSONObject() : new JSONObject(st.toString());
+        }
+    }
+
+    public void setUiState(JSONObject st) throws JSONException {
+        synchronized (lock) {
+            root.put("uiState", st == null ? new JSONObject() : new JSONObject(st.toString()));
+            dirty = true;
+            saveLocked();
+        }
     }
 
     public boolean isDirty() {
@@ -703,6 +752,7 @@ public final class Config {
         caps.put("stream", "unknown");
         caps.put("audio", meta.optBoolean("audio", false) ? "yes" : "unknown");
         caps.put("video", meta.optBoolean("video", false) ? "yes" : "unknown");
+        caps.put("reasoning", (meta.optBoolean("reasoning", false) || Util.reasoningHint(id)) ? "yes" : "unknown");
         m.put("caps", caps);
         return m;
     }
@@ -720,23 +770,34 @@ public final class Config {
             String uid = provider + "::" + id;
             JSONObject m = models.optJSONObject(uid);
             boolean added = false;
+            boolean changed = false;
             if (m == null) {
                 m = newModel(provider, id, meta);
+                String displayName = meta == null ? "" : meta.optString("displayName", "").trim();
+                if (!displayName.isEmpty() && m.optString("alias", "").isEmpty()) m.put("alias", displayName);
                 models.put(uid, m);
                 added = true;
             } else {
-                if (meta.optLong("ctx", 0) > 0 && m.optLong("ctx", 0) == 0) m.put("ctx", meta.optLong("ctx"));
-                if (meta.optJSONObject("price") != null && !isPaid(m)) m.put("price", meta.getJSONObject("price"));
+                // A catalog refresh may only fill gaps: user-owned settings are never replaced.
+                long newCtx = meta.optLong("ctx", 0);
+                if (newCtx > 0 && m.optLong("ctx", 0) == 0) { m.put("ctx", newCtx); changed = true; }
+                if (meta.optJSONObject("price") != null && !isPaid(m)) { m.put("price", meta.getJSONObject("price")); changed = true; }
                 JSONObject caps = m.optJSONObject("caps");
                 if (caps == null) { caps = new JSONObject(); m.put("caps", caps); }
                 if (meta.optBoolean("vl", false)) {
-                    m.put("vl", true);
-                    if ("unknown".equals(caps.optString("image"))) caps.put("image", "yes");
+                    if (!m.optBoolean("vl", false)) { m.put("vl", true); changed = true; }
+                    if ("unknown".equals(caps.optString("image"))) { caps.put("image", "yes"); changed = true; }
                 }
-                if (meta.optBoolean("audio", false) && "unknown".equals(caps.optString("audio"))) caps.put("audio", "yes");
-                if (meta.optBoolean("video", false) && "unknown".equals(caps.optString("video"))) caps.put("video", "yes");
+                if (meta.optBoolean("audio", false) && "unknown".equals(caps.optString("audio"))) { caps.put("audio", "yes"); changed = true; }
+                if (meta.optBoolean("video", false) && "unknown".equals(caps.optString("video"))) { caps.put("video", "yes"); changed = true; }
+                if ("unknown".equals(caps.optString("reasoning"))
+                        && (meta.optBoolean("reasoning", false) || Util.reasoningHint(m.optString("id", "")))) {
+                    caps.put("reasoning", "yes");
+                    changed = true;
+                }
             }
             m.put("_added", added);
+            m.put("_changed", changed);
             dirty = true;
             return m;
         }
@@ -786,6 +847,11 @@ public final class Config {
             for (String flag : new String[]{"noImages", "noSystem", "mergeRoles"}) {
                 if (patch.has(flag)) m.put(flag, patch.optBoolean(flag));
             }
+            if (patch.has("ccAlias")) {
+                Object v = patch.opt("ccAlias");
+                if (v == null || v == JSONObject.NULL) m.remove("ccAlias");
+                else m.put("ccAlias", Boolean.valueOf(String.valueOf(v)));
+            }
             if (patch.optBoolean("default", false)) root.getJSONObject("settings").put("defaultModel", uid);
             if (patch.has("enabled") && patch.optBoolean("enabled")) autoDefaultLocked();
             dirty = true;
@@ -794,17 +860,51 @@ public final class Config {
     }
 
     public JSONObject bulkModels(String action, JSONArray uids) throws JSONException {
+        return bulkModelsScoped(action, uids, "", null);
+    }
+
+    /**
+     * Bulk model operations. Targets are either the given uids or — when uids is empty —
+     * every model matching scope+filters, computed server-side so operations like
+     * "hide unselected" really cover the whole scope and not just the first page
+     * the dashboard happens to show.
+     */
+    public JSONObject bulkModelsScoped(String action, JSONArray uids, String scope, JSONObject filters) throws JSONException {
         synchronized (lock) {
             JSONObject models = root.getJSONObject("models");
             List<String> targets = new ArrayList<>();
-            if (uids != null) {
+            if ("hideUnselected".equals(action)) {
+                // The scope comes from scope+filters; uids are the models to KEEP visible.
+                Iterator<String> it = models.keys();
+                while (it.hasNext()) {
+                    String u = it.next();
+                    JSONObject m = models.optJSONObject(u);
+                    if (m == null) continue;
+                    if ("enabled".equals(scope) && !m.optBoolean("enabled")) continue;
+                    if (!matchesFilters(m, filters)) continue;
+                    targets.add(u);
+                }
+                java.util.Set<String> sel = new java.util.HashSet<>();
+                if (uids != null) for (int i = 0; i < uids.length(); i++) sel.add(uids.optString(i, ""));
+                List<String> rest = new ArrayList<>();
+                for (String u : targets) if (!sel.contains(u)) rest.add(u);
+                targets = rest;
+                action = "hide";
+            } else if (uids != null && uids.length() > 0) {
                 for (int i = 0; i < uids.length(); i++) {
                     String u = uids.optString(i, "");
                     if (models.has(u)) targets.add(u);
                 }
             } else {
                 Iterator<String> it = models.keys();
-                while (it.hasNext()) targets.add(it.next());
+                while (it.hasNext()) {
+                    String u = it.next();
+                    JSONObject m = models.optJSONObject(u);
+                    if (m == null) continue;
+                    if ("enabled".equals(scope) && !m.optBoolean("enabled")) continue;
+                    if (!matchesFilters(m, filters)) continue;
+                    targets.add(u);
+                }
             }
             for (String u : targets) {
                 JSONObject m = models.optJSONObject(u);
@@ -832,6 +932,44 @@ public final class Config {
             dirty = true;
             return publicStateLocked(false, 0, port(), 0);
         }
+    }
+
+    /** Server-side mirror of the dashboard model filters; null/empty filters match everything. */
+    private boolean matchesFilters(JSONObject m, JSONObject f) throws JSONException {
+        if (f == null) return true;
+        String provider = f.optString("provider", "");
+        if (!provider.isEmpty() && !provider.equals(m.optString("provider"))) return false;
+        String kind = f.optString("kind", "");
+        if (!kind.isEmpty() && !"all".equals(kind) && !kind.equals(m.optString("kind"))) return false;
+        for (String flag : new String[]{"enabled", "hidden", "favorite"}) {
+            if (f.has(flag) && f.opt(flag) instanceof Boolean && f.optBoolean(flag) != m.optBoolean(flag)) return false;
+        }
+        String query = f.optString("query", "").trim().toLowerCase(Locale.ROOT);
+        if (!query.isEmpty()) {
+            String hay = (m.optString("id", "") + " " + m.optString("alias", "") + " " + m.optString("uid", "")).toLowerCase(Locale.ROOT);
+            if (!hay.contains(query)) return false;
+        }
+        String cap = f.optString("capability", "");
+        if (cap.isEmpty() || "all".equals(cap)) return true;
+        JSONObject caps = m.optJSONObject("caps");
+        JSONObject test = m.optJSONObject("test");
+        JSONObject chat = test == null ? null : test.optJSONObject("chat");
+        boolean okChat = chat != null && chat.optBoolean("ok", false);
+        boolean failChat = chat != null && chat.has("ok") && !chat.optBoolean("ok", true);
+        if ("healthy".equals(cap) || "passed".equals(cap)) return okChat;
+        if ("failed".equals(cap)) return failChat;
+        if ("untested".equals(cap)) return chat == null;
+        if (caps == null) return false;
+        if ("image".equals(cap)) return "yes".equals(caps.optString("image"));
+        if ("noImage".equals(cap)) return "no".equals(caps.optString("image"));
+        if ("tools".equals(cap)) return "yes".equals(caps.optString("tools"));
+        if ("noTools".equals(cap)) return "no".equals(caps.optString("tools"));
+        if ("stream".equals(cap)) return "yes".equals(caps.optString("stream"));
+        if ("noStream".equals(cap)) return "no".equals(caps.optString("stream"));
+        if ("audio".equals(cap)) return "yes".equals(caps.optString("audio"));
+        if ("video".equals(cap)) return "yes".equals(caps.optString("video"));
+        if ("reasoning".equals(cap)) return "yes".equals(caps.optString("reasoning"));
+        return true;
     }
 
     public void resetCooldowns(String uid) throws JSONException {
@@ -875,6 +1013,72 @@ public final class Config {
         }
     }
 
+    // ------------------------------------------------------------ Claude Code discovery aliases
+
+    /**
+     * The "claude/&lt;provider&gt;/&lt;id&gt;" mirror that lets non-Claude models pass Claude Code's
+     * discovery filter (the /model picker only lists ids starting with claude/anthropic).
+     * Returns null when aliasing is off, or when the id is already a real Claude-style name
+     * that must never be wrapped.
+     */
+    public String aliasFor(JSONObject m) throws JSONException {
+        if (m == null) return null;
+        String id = m.optString("id", "");
+        // Claude Code's discovery filter already accepts any claude*/anthropic* id, so real
+        // Claude-style names must never be wrapped — wrapping them would only mangle them.
+        if (id.startsWith("claude") || id.startsWith("anthropic")) return null;
+        if (!ccAliasEnabled(m)) return null;
+        return "claude/" + m.optString("provider", "") + "/" + id;
+    }
+
+    /** Combo mirror: "claude/combo/&lt;combo id&gt;". Gated by the global toggle only. */
+    public String comboAlias(JSONObject c) throws JSONException {
+        if (c == null) return null;
+        synchronized (lock) {
+            if (!root.getJSONObject("settings").optBoolean("ccAliases", true)) return null;
+        }
+        return "claude/combo/" + c.optString("id", "");
+    }
+
+    /** Three-level gate, most specific wins: model -> provider -> global setting. */
+    private boolean ccAliasEnabled(JSONObject m) throws JSONException {
+        synchronized (lock) {
+            if (m.has("ccAlias")) return m.optBoolean("ccAlias");
+            JSONObject p = providerLocked(m.optString("provider", ""));
+            if (p != null && p.has("ccAlias")) return p.optBoolean("ccAlias");
+            return root.getJSONObject("settings").optBoolean("ccAliases", true);
+        }
+    }
+
+    /**
+     * Reverse mapping for discovery aliases: model uid, "combo:&lt;id&gt;", or null.
+     * Deliberately ignores the on/off toggles — a client that already knows an alias must keep
+     * working after the toggle flips, and the alias never reaches the provider (resolution
+     * returns the original model object, whose id is what Upstream sends).
+     * A model match wins over a combo match when both could parse.
+     */
+    public String unalias(String name) throws JSONException {
+        if (name == null || !name.startsWith("claude/")) return null;
+        String rest = name.substring("claude/".length());
+        if (rest.isEmpty()) return null;
+        synchronized (lock) {
+            int slash = rest.indexOf('/');
+            if (slash > 0 && slash < rest.length() - 1) {
+                String uid = rest.substring(0, slash) + "::" + rest.substring(slash + 1);
+                if (root.getJSONObject("models").has(uid)) return uid;
+            }
+            if (rest.startsWith("combo/")) {
+                String cid = rest.substring("combo/".length());
+                JSONArray combos = root.getJSONArray("combos");
+                for (int i = 0; i < combos.length(); i++) {
+                    JSONObject c = combos.optJSONObject(i);
+                    if (c != null && !cid.isEmpty() && cid.equals(c.optString("id"))) return "combo:" + cid;
+                }
+            }
+        }
+        return null;
+    }
+
     // ------------------------------------------------------------ providers / combos
 
     public JSONObject upsertProvider(JSONObject b) throws JSONException {
@@ -904,7 +1108,8 @@ public final class Config {
             if (p == null) {
                 p = new JSONObject();
                 String name = b.optString("name", "مزود");
-                p.put("id", Util.slug(name) + "-" + Integer.toString((int) (Math.random() * 46656), 36));
+                // Clean, stable, unique ids: they appear inside Claude Code discovery aliases.
+                p.put("id", uniqueProviderId(name));
                 p.put("headers", new JSONObject());
                 p.put("enabled", true);
                 arr.put(p);
@@ -938,6 +1143,11 @@ public final class Config {
             if (b.has("messagesPath")) p.put("messagesPath", Util.pathWithSlash(b.optString("messagesPath")));
             if (b.has("allowInsecure")) p.put("allowInsecure", b.optBoolean("allowInsecure"));
             if (b.has("enabled")) p.put("enabled", b.optBoolean("enabled"));
+            if (b.has("ccAlias")) {
+                Object v = b.opt("ccAlias");
+                if (v == null || v == JSONObject.NULL) p.remove("ccAlias");
+                else p.put("ccAlias", Boolean.valueOf(String.valueOf(v)));
+            }
             String base = p.optString("baseUrl", "");
             if (!base.isEmpty()) {
                 if (!(base.startsWith("http://") || base.startsWith("https://"))) {
@@ -960,6 +1170,22 @@ public final class Config {
         }
     }
 
+    /** Clean, unique provider id derived from the name: "My Prov" -> "my-prov", then "my-prov-2", ... */
+    private String uniqueProviderId(String name) throws JSONException {
+        String base = Util.slug(name);
+        JSONArray arr = root.getJSONArray("providers");
+        String cand = base;
+        for (int n = 2; ; n++) {
+            boolean taken = false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject x = arr.optJSONObject(i);
+                if (x != null && cand.equals(x.optString("id"))) { taken = true; break; }
+            }
+            if (!taken) return cand;
+            cand = base + "-" + n;
+        }
+    }
+
     /** Stores the outcome of a real connectivity/authentication test for the provider card. */
     public void setProviderTest(String id, JSONObject result) throws JSONException {
         synchronized (lock) {
@@ -967,6 +1193,30 @@ public final class Config {
             if (p == null) return;
             p.put("lastTest", result == null ? new JSONObject() : new JSONObject(result.toString()));
             dirty = true;
+        }
+    }
+
+    /** Stores the outcome of the last catalog sync (time, counts, connection state, error). */
+    public void setProviderSync(String id, JSONObject result) throws JSONException {
+        synchronized (lock) {
+            JSONObject p = providerLocked(id);
+            if (p == null) return;
+            p.put("lastSync", result == null ? new JSONObject() : new JSONObject(result.toString()));
+            dirty = true;
+        }
+    }
+
+    /** Number of catalog models currently stored for one provider. */
+    public int discoveredCount(String providerId) throws JSONException {
+        synchronized (lock) {
+            int n = 0;
+            JSONObject models = root.getJSONObject("models");
+            Iterator<String> it = models.keys();
+            while (it.hasNext()) {
+                JSONObject m = models.optJSONObject(it.next());
+                if (m != null && providerId.equals(m.optString("provider"))) n++;
+            }
+            return n;
         }
     }
 
@@ -1044,7 +1294,9 @@ public final class Config {
                 arr.put(c);
             }
             c.put("name", name);
-            c.put("strategy", "fallback");
+            String strategy = b.optString("strategy", "");
+            if (!"random_fallback".equals(strategy) && !"round_robin".equals(strategy)) strategy = "priority_sequential";
+            c.put("strategy", strategy);
             c.remove("rr");
             c.put("steps", steps);
             dirty = true;
@@ -1089,7 +1341,8 @@ public final class Config {
             if (n.has("streamIdleSec")) s.put("streamIdleSec", Util.numInt(n.opt("streamIdleSec"), 20, 900, 120));
             if (n.has("retries")) s.put("retries", Util.numInt(n.opt("retries"), 0, 5, 1));
             if (n.has("dailyBudgetUsd")) s.put("dailyBudgetUsd", Util.num(n.opt("dailyBudgetUsd"), 0, 100000, 0));
-            for (String k : new String[]{"emulateTools", "stripImages", "stripThink", "corsOpen", "wakeLock"}) {
+            if (n.has("syncIntervalMin")) s.put("syncIntervalMin", Util.numInt(n.opt("syncIntervalMin"), 0, 10080, 0));
+            for (String k : new String[]{"emulateTools", "stripImages", "stripThink", "corsOpen", "wakeLock", "ccAliases"}) {
                 if (n.has(k)) s.put(k, n.optBoolean(k));
             }
             if (n.has("safeguardMode")) {

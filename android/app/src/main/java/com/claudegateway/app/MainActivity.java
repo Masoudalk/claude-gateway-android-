@@ -18,6 +18,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import com.claudegateway.core.Util;
+
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -59,7 +61,7 @@ public final class MainActivity extends Activity {
         s.setBuiltInZoomControls(false);
         s.setSaveFormData(false);
         s.setGeolocationEnabled(false);
-        s.setUserAgentString(s.getUserAgentString() + " ClaudeGatewayApp/3.1.0");
+        s.setUserAgentString(s.getUserAgentString() + " ClaudeGatewayApp/" + Util.VERSION);
         web.addJavascriptInterface(new Bridge(), "AndroidFiles");
         web.setWebChromeClient(new WebChromeClient());
         web.setWebViewClient(new WebViewClient() {

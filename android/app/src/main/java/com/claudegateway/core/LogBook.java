@@ -98,12 +98,34 @@ public final class LogBook {
             o.put("errors", 0);
             o.put("fallback", false);
             o.put("fallbackReason", "");
+            o.put("resolutionSource", "");
+            o.put("resolvedUid", "");
+            o.put("upstreamModel", "");
+            o.put("tier", "");
+            o.put("combo", "");
+            o.put("strategy", "");
             o.put("startedAt", System.currentTimeMillis());
             o.put("state", "queued");
             o.put("attempts", new JSONArray());
             active.put(id, o);
         } catch (Exception ignored) {}
         return id;
+    }
+
+    /** Records how the requested model name was resolved to the actual target. */
+    public synchronized void resolution(String id, Gateway.Resolution res) {
+        JSONObject o = id == null ? null : active.get(id);
+        if (o == null || res == null) return;
+        try {
+            o.put("resolutionSource", res.source);
+            o.put("resolvedUid", res.resolvedUid);
+            o.put("tier", res.tier);
+            o.put("combo", res.comboName);
+            o.put("strategy", res.strategy);
+            if (res.target != null && res.target.model != null) {
+                o.put("upstreamModel", res.target.model.optString("id", ""));
+            }
+        } catch (Exception ignored) {}
     }
 
     /** Records what kind of request this is, derived from the actual Anthropic body. */
@@ -213,6 +235,12 @@ public final class LogBook {
             o.put("errors", op == null ? 0 : op.optInt("errors", 0));
             o.put("fallback", op != null && op.optBoolean("fallback"));
             o.put("fallbackReason", op == null ? "" : op.optString("fallbackReason", ""));
+            o.put("resolutionSource", op == null ? "" : op.optString("resolutionSource", ""));
+            o.put("resolvedUid", op == null ? "" : op.optString("resolvedUid", ""));
+            o.put("upstreamModel", op == null ? "" : op.optString("upstreamModel", ""));
+            o.put("tier", op == null ? "" : op.optString("tier", ""));
+            o.put("combo", op == null ? "" : op.optString("combo", ""));
+            o.put("strategy", op == null ? "" : op.optString("strategy", ""));
             o.put("state", status >= 400 ? "failed" : "completed");
             o.put("status", status);
             o.put("ms", ms);

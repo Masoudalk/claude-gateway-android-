@@ -5,6 +5,7 @@ import org.json.JSONObject;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -68,5 +69,27 @@ public class GatewayTest {
         assertEquals("unsupported", Util.errorKind(400, "tool calling is not supported"));
         assertEquals("connection", Util.errorKind(0, "connection refused"));
         assertEquals("timeout", Util.errorKind(0, "read timeout"));
+    }
+
+    @Test
+    public void reasoningHintsMatchDeclaredReasoningModels() {
+        assertTrue(Util.reasoningHint("o1-mini"));
+        assertTrue(Util.reasoningHint("deepseek-r1"));
+        assertTrue(Util.reasoningHint("QwQ-32B"));
+        assertTrue(Util.reasoningHint("model-reasoning-x"));
+        assertFalse(Util.reasoningHint("gpt-4o"));
+        assertFalse(Util.reasoningHint("llama-3.3-70b"));
+        assertFalse(Util.reasoningHint(""));
+    }
+
+    @Test
+    public void httpStatusIsExtractedFromExceptionMessages() {
+        assertEquals(401, Util.httpStatusFromMessage("HTTP 401: {\"error\":\"bad key\"}"));
+        assertEquals(429, Util.httpStatusFromMessage("HTTP 429: slow down"));
+        assertEquals(500, Util.httpStatusFromMessage("HTTP 500"));
+        assertEquals(0, Util.httpStatusFromMessage("connection refused"));
+        assertEquals(0, Util.httpStatusFromMessage(null));
+        // An HTTP-like number inside the body must not be mistaken for the status.
+        assertEquals(0, Util.httpStatusFromMessage("read timeout after HTTP-ish text"));
     }
 }
