@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.claudegateway.app'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.claudegateway.app'
+        minSdk 26
+        targetSdk 36
+        versionCode 310
+        versionName '3.1.0'
+    }
+
+    buildTypes {
+        debug {
+            // Signed with the standard debug keystore; installable as-is.
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // CI signing: only applied when the keystore is provided (see .github/workflows/android.yml).
+            def ksPath = System.getenv('KEYSTORE_PATH')
+            if (ksPath && file(ksPath).exists()) {
+                signingConfig signingConfigs.create('release') {
+                    storeFile file(ksPath)
+                    storePassword System.getenv('KEYSTORE_PASSWORD')
+                    keyAlias System.getenv('KEY_ALIAS')
+                    keyPassword System.getenv('KEY_PASSWORD')
+                }
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    testOptions {
+        unitTests.includeAndroidResources = false
+    }
+
+    lint {
+        abortOnError true
+        checkReleaseBuilds true
+        warningsAsErrors false
+    }
+
+    packagingOptions {
+        resources {
+            excludes += ['META-INF/LICENSE*', 'META-INF/NOTICE*']
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

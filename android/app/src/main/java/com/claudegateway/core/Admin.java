@@ -1,0 +1,353 @@
+package com.claudegateway.core;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Admin API: loopback-only guard, token check and JSON mutations.
+ * The dashboard HTML embeds the token; every /api call must echo it in x-admin-token.
+ */
+public final class Admin {
+    public interface Dashboard {
+        String html(String adminToken) throws Exception;
+    }
+
+    public interface Status {
+        boolean running();
+        int port();
+        long uptimeSec();
+    }
+
+    private final Config cfg;
+    private final Gateway gw;
+    private final LogBook log;
+    private final Dashboard dashboard;
+    private final Status status;
+
+    public Admin(Config cfg, Gateway gw, LogBook log, Dashboard dashboard, Status status) {
+        this.cfg = cfg;
+        this.gw = gw;
+        this.log = log;
+        this.dashboard = dashboard;
+        this.status = status;
+    }
+
+    /** True when the request is allowed to touch the admin surface at all. */
+    public boolean guard(HttpRequest req) {
+        String host = req.header("host");
+        if (host == null || host.trim().isEmpty()) return false;
+        String hostOnly = hostOnly(host);
+        if (!Util.isLoopbackHost(hostOnly)) return false;
+        String origin = req.header("origin");
+        if (origin != null && !origin.isEmpty()) {
+            try {
+                String oh = new java.net.URI(origin).getHost();
+                if (oh == null || !oh.equalsIgnoreCase(hostOnly)) return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        String site = req.header("sec-fetch-site");
+        if (site != null && !"same-origin".equals(site) && !"none".equals(site)) return false;
+        return true;
+    }
+
+    public boolean tokenOk(HttpRequest req) {
+        String expected = cfg.adminToken();
+        String got = req.header("x-admin-token");
+        if (expected == null || expected.isEmpty() || got == null) return false;
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8), got.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String hostOnly(String host) {
+        String h = host.trim();
+        if (h.startsWith("[")) {
+            int end = h.indexOf(']');
+            return end > 0 ? h.substring(0, end + 1) : h;
+        }
+        int colon = h.lastIndexOf(':');
+        if (colon > 0 && h.indexOf(':') == colon) return h.substring(0, colon);
+        return h;
+    }
+
+    public void handle(HttpRequest req, Exchange ex) throws Exception {
+        if (!tokenOk(req)) {
+            sendApiError(ex, 403, "admin token مطلوب");
+            return;
+        }
+        String p = req.path;
+        if (req.isGet()) {
+            if ("/api/state".equals(p)) {
+                ex.sendJson(200, cfg.publicState(status.running(), status.uptimeSec(), status.port()));
+                return;
+            }
+            if ("/api/log".equals(p)) {
+                JSONObject o = new JSONObject();
+                o.put("log", log.toJson());
+                ex.sendJson(200, o);
+                return;
+            }
+            if ("/api/ops".equals(p)) {
+                JSONObject o = new JSONObject();
+                o.put("active", log.activeJson());
+                JSONArray history = log.toJson();
+                o.put("last", history.length() > 0 ? history.getJSONObject(0) : JSONObject.NULL);
+                ex.sendJson(200, o);
+                return;
+            }
+            if ("/api/export".equals(p)) {
+                export(req, ex);
+                return;
+            }
+            if ("/api/diagnostics".equals(p)) {
+                ex.sendJson(200, cfg.diagnostics());
+                return;
+            }
+            sendApiError(ex, 404, "not found");
+            return;
+        }
+        if (!req.isPost()) {
+            sendApiError(ex, 405, "method not allowed");
+            return;
+        }
+        String ct = req.header("content-type");
+        if (ct == null || !ct.toLowerCase(java.util.Locale.ROOT).startsWith("application/json")) {
+            sendApiError(ex, 415, "Content-Type: application/json مطلوب");
+            return;
+        }
+        JSONObject b;
+        try {
+            b = req.json();
+        } catch (Exception e) {
+            sendApiError(ex, 400, "JSON غير صالح");
+            return;
+        }
+        if ("/api/log/clear".equals(p)) {
+            log.clear();
+            ex.sendJson(200, ok());
+            return;
+        }
+        if ("/api/stats/reset".equals(p)) {
+            cfg.resetStats();
+            cfg.markDirty();
+            ex.sendJson(200, ok());
+            return;
+        }
+        if ("/api/provider".equals(p)) {
+            try {
+                cfg.upsertProvider(b);
+            } catch (Exception e) {
+                sendApiError(ex, 400, e.getMessage());
+                return;
+            }
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/provider/delete".equals(p)) {
+            cfg.deleteProvider(b.optString("id"));
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/provider/fetch".equals(p)) {
+            JSONObject pr = cfg.provider(b.optString("id"));
+            if (pr == null) {
+                sendApiError(ex, 404, "مزود غير موجود");
+                return;
+            }
+            try {
+                JSONObject r = gw.fetchModels(pr);
+                r.put("state", cfg.publicState(status.running(), status.uptimeSec(), status.port()));
+                ex.sendJson(200, r);
+            } catch (Exception e) {
+                sendApiError(ex, 502, Util.redact(e.getMessage()));
+            }
+            return;
+        }
+        if ("/api/model/add".equals(p)) {
+            JSONObject pr = cfg.provider(b.optString("provider"));
+            String id = b.optString("id", "").trim();
+            if (pr == null || id.isEmpty()) {
+                sendApiError(ex, 400, "بيانات ناقصة");
+                return;
+            }
+            String uid = pr.optString("id") + "::" + id;
+            if (cfg.addManualModel(pr.optString("id"), id, b.optString("alias", "")) == null) {                sendApiError(ex, 400, "بيانات ناقصة");
+                return;
+            }
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/model/update".equals(p)) {
+            JSONObject m = cfg.updateModel(b.optString("uid"), b.optJSONObject("patch"));
+            if (m == null) {
+                sendApiError(ex, 404, "not found");
+                return;
+            }
+            cfg.autoDefault();
+            cfg.markDirty();
+            JSONObject r = new JSONObject();
+            r.put("model", m);
+            ex.sendJson(200, r);
+            return;
+        }
+        if ("/api/model/bulk".equals(p)) {
+            cfg.bulkModels(b.optString("action"), b.optJSONArray("uids"));
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/cooldown/reset".equals(p)) {
+            cfg.resetCooldowns(b.optString("uid", ""));
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/combo".equals(p)) {
+            try {
+                cfg.upsertCombo(b);
+            } catch (Exception e) {
+                sendApiError(ex, 400, e.getMessage());
+                return;
+            }
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/combo/delete".equals(p)) {
+            cfg.deleteCombo(b.optString("id"));
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/test".equals(p)) {
+            JSONObject m = cfg.model(b.optString("uid"));
+            if (m == null) {
+                sendApiError(ex, 404, "not found");
+                return;
+            }
+            String kind = b.optString("kind", "chat");
+            if (!"tools".equals(kind) && !"vision".equals(kind) && !"stream".equals(kind)) kind = "chat";
+            gw.runTest(m, kind);
+            cfg.markDirty();
+            JSONObject r = new JSONObject();
+            r.put("model", m);
+            ex.sendJson(200, r);
+            return;
+        }
+        if ("/api/settings".equals(p)) {
+            cfg.applySettings(b);
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/prompt".equals(p)) {
+            JSONArray items = b.optJSONArray("items");
+            if (items == null || items.length() == 0) {
+                sendApiError(ex, 400, "invalid");
+                return;
+            }
+            try {
+                cfg.setPrompt(b);
+            } catch (Exception e) {
+                sendApiError(ex, 400, e.getMessage());
+                return;
+            }
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        if ("/api/import".equals(p)) {
+            try {
+                cfg.importConfig(b.optJSONObject("config") != null ? b.getJSONObject("config") : b);
+            } catch (Exception e) {
+                sendApiError(ex, 400, Util.redact(e.getMessage()));
+                return;
+            }
+            cfg.autoDefault();
+            cfg.markDirty();
+            sendState(ex);
+            return;
+        }
+        sendApiError(ex, 404, "not found");
+    }
+
+    private void sendState(Exchange ex) throws Exception {
+        ex.sendJson(200, cfg.publicState(status.running(), status.uptimeSec(), status.port()));
+    }
+
+    private static JSONObject ok() throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        return o;
+    }
+
+    private static void sendApiError(Exchange ex, int status, String message) throws IOException {
+        ex.sendJson(status, Util.errObj(message == null ? "error" : message, Util.errorType(status)));
+    }
+
+    private void export(HttpRequest req, Exchange ex) throws Exception {
+        String what = req.queryParam("what");
+        if (what == null || what.isEmpty()) what = "models";
+        String fmt = req.queryParam("format");
+        if (fmt == null || fmt.isEmpty()) fmt = "json";
+        Map<String, String> h = new LinkedHashMap<>();
+        if ("config".equals(what)) {
+            JSONObject c = cfg.exportConfig(false);
+            h.put("content-disposition", "attachment; filename=\"gateway-config.json\"");
+            ex.sendText(200, "application/json; charset=utf-8", pretty(c), h);
+            return;
+        }
+        if ("log".equals(what)) {
+            h.put("content-disposition", "attachment; filename=\"gateway-log.json\"");
+            ex.sendText(200, "application/json; charset=utf-8", pretty(log.toJson()), h);
+            return;
+        }
+        if ("results".equals(what)) {
+            JSONArray rows = new JSONArray();
+            JSONArray models = cfg.modelRows();
+            for (int i = 0; i < models.length(); i++) {
+                JSONObject m = models.optJSONObject(i);
+                if (m == null) continue;
+                JSONObject r = new JSONObject();
+                r.put("provider", m.optString("provider"));
+                r.put("id", m.optString("id"));
+                JSONObject model = cfg.model(m.optString("provider") + "::" + m.optString("id"));
+                r.put("test", model == null ? new JSONObject() : model.optJSONObject("test"));
+                rows.put(r);
+            }
+            h.put("content-disposition", "attachment; filename=\"models-results.json\"");
+            ex.sendText(200, "application/json; charset=utf-8", pretty(rows), h);
+            return;
+        }
+        if ("csv".equals(fmt)) {
+            h.put("content-disposition", "attachment; filename=\"models.csv\"");
+            ex.sendText(200, "text/csv; charset=utf-8", cfg.modelsCsv(), h);
+            return;
+        }
+        h.put("content-disposition", "attachment; filename=\"models.json\"");
+        ex.sendText(200, "application/json; charset=utf-8", pretty(cfg.modelRows()), h);
+    }
+
+    private static String pretty(Object o) throws Exception {
+        String compact = o instanceof JSONArray ? ((JSONArray) o).toString(2) : ((JSONObject) o).toString(2);
+        return compact;
+    }
+
+    public String dashboardHtml() throws Exception {
+        return dashboard.html(cfg.adminToken());
+    }
+}
