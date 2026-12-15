@@ -1,2 +1,4 @@
 0a34b8ba06ed788472194bfc20422f82ad5ce3eec5f34c5fd3c7465219bc7da5  Claude-Gateway-3.1.0-debug.apk
 5d0e5079dd47a998232f7fd3661b61b3126c567aef0586509a05c970575812bb  Claude-Gateway-3.1.0-release-unsigned.apk
+d5a781627c685c61f2815d273baab048da34da67ac5a566d8389670df0887929  Claude-Gateway-3.2.0-debug.apk
+9989fc8b056c05ced8afb9d175bb08e595ed251aeff898fe4614dba64e195c0c  Claude-Gateway-3.2.0-release-unsigned.apk
