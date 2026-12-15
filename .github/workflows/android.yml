@@ -7,6 +7,7 @@ on:
       - 'claude-gateway-android-3.1.0-github-ready.zip'
       - '.github/workflows/android.yml'
       - 'README.md'
+      - '.patches/**'
   workflow_dispatch:
 
 permissions:
@@ -30,6 +31,19 @@ jobs:
           unzip -q claude-gateway-android-3.1.0-github-ready.zip -d .build-src
           test -f .build-src/gradlew
           chmod +x .build-src/gradlew
+
+      - name: Apply persistence, request tracing, model and routing fixes
+        run: |
+          cat .patches/p00 .patches/p01 .patches/p02 .patches/p03 .patches/p04 > /tmp/fixes.patch.gz.b64
+          python3 - <<'PY'
+          import base64, gzip
+          from pathlib import Path
+          encoded = Path('/tmp/fixes.patch.gz.b64').read_text().strip()
+          patch = gzip.decompress(base64.b64decode(encoded))
+          Path('/tmp/claude-gateway-fixes.patch').write_bytes(patch)
+          PY
+          patch --dry-run -p1 -d .build-src < /tmp/claude-gateway-fixes.patch
+          patch -p1 -d .build-src < /tmp/claude-gateway-fixes.patch
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
