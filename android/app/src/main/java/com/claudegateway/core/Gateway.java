@@ -404,6 +404,83 @@ public final class Gateway {
         try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
     }
 
+    // ------------------------------------------------------------ /v1/models
+
+    /**
+     * Anthropic-style model listing. Enabled, visible models are listed by their original id
+     * (plus the user alias when set); when discovery aliases are on, every model is also
+     * mirrored under "claude/&lt;provider&gt;/&lt;id&gt;" so non-Claude models pass Claude Code's
+     * /model picker filter (it only lists ids prefixed with claude or anthropic). Hidden and
+     * disabled models are never listed; the alias never replaces the original id sent upstream.
+     */
+    public JSONObject modelsList() throws Exception {
+        JSONArray data = new JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        boolean cc = cfg.settings().optBoolean("ccAliases", true);
+        JSONArray combos = cfg.combos();
+        for (int i = 0; i < combos.length(); i++) {
+            JSONObject c = combos.optJSONObject(i);
+            if (c == null) continue;
+            String name = c.optString("name", "");
+            if (!name.isEmpty()) addModel(data, seen, name, name);
+            if (cc) {
+                String alias = cfg.comboAlias(c);
+                if (alias != null) addModel(data, seen, alias, "Combo: " + name);
+            }
+        }
+        JSONObject models = cfg.models();
+        java.util.Iterator<String> it = models.keys();
+        while (it.hasNext()) {
+            JSONObject m = models.optJSONObject(it.next());
+            if (m == null) continue;
+            if (!m.optBoolean("enabled")) continue;
+            if (m.optBoolean("hidden")) continue;
+            String id = m.optString("id");
+            String alias = m.optString("alias", "");
+            String shown = alias.isEmpty() ? id : alias;
+            addModel(data, seen, id, shown);
+            if (cc) {
+                String disc = cfg.aliasFor(m);
+                if (disc != null) addModel(data, seen, disc, shown + " — " + providerDisplayName(m.optString("provider")));
+            }
+        }
+        if (data.length() == 0) {
+            JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
+            if (def != null) {
+                JSONObject c = def.optJSONObject("combo");
+                JSONObject m = def.optJSONObject("model");
+                if (c != null) addModel(data, seen, c.optString("name"), c.optString("name"));
+                else if (m != null) addModel(data, seen, m.optString("id"),
+                        m.optString("alias").isEmpty() ? m.optString("id") : m.optString("alias"));
+            }
+        }
+        JSONObject out = new JSONObject();
+        out.put("data", data);
+        out.put("has_more", false);
+        out.put("first_id", data.length() > 0 ? data.getJSONObject(0).optString("id") : JSONObject.NULL);
+        out.put("last_id", data.length() > 0 ? data.getJSONObject(data.length() - 1).optString("id") : JSONObject.NULL);
+        return out;
+    }
+
+    private static void addModel(JSONArray data, java.util.Set<String> seen, String id, String displayName) throws Exception {
+        if (id == null || id.isEmpty() || !seen.add(id)) return;
+        JSONObject o = new JSONObject();
+        o.put("type", "model");
+        o.put("id", id);
+        o.put("display_name", displayName == null || displayName.isEmpty() ? id : displayName);
+        o.put("created_at", "2025-01-01T00:00:00Z");
+        data.put(o);
+    }
+
+    private String providerDisplayName(String pid) {
+        try {
+            JSONObject p = cfg.provider(pid);
+            if (p != null && !p.optString("name").isEmpty()) return p.optString("name");
+        } catch (Exception ignored) {
+        }
+        return pid;
+    }
+
     // ------------------------------------------------------------ catalog sync
 
     /**

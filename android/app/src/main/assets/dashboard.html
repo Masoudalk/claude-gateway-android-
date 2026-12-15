@@ -145,8 +145,8 @@ var S = null, TAB = "conn", EDM = null, EDC = null, EDITP = null, PROMPT = null,
     TESTS = { stop: false, running: false }, OPS_TIMER = null;
 var TABS = [
   ["conn", "🔌 الربط"], ["prov", "🌐 المزودون"], ["models", "🧩 النماذج"], ["combo", "🔀 المسارات"],
-  ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"], ["backup", "💾 النسخ"],
-  ["set", "⚙️ الإعدادات"], ["diag", "🩺 التشخيص"]
+  ["cc", "🤖 Claude Code"], ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"],
+  ["backup", "💾 النسخ"], ["set", "⚙️ الإعدادات"], ["diag", "🩺 التشخيص"]
 ];
 var VIS = { q: "", prov: "", kind: "chat", working: false, hideFailed: false, showHidden: false, capability: "all", selected: {}, limit: 60 };
 var PRESETS = [
@@ -235,7 +235,7 @@ function draw() {
   });
   var m = $("main");
   m.textContent = "";
-  ({ conn: tConn, prov: tProv, models: tModels, combo: tCombo, prompt: tPrompt, test: tTest, log: tLog, backup: tBackup, set: tSet, diag: tDiag })[TAB](m);
+  ({ conn: tConn, prov: tProv, models: tModels, combo: tCombo, cc: tCC, prompt: tPrompt, test: tTest, log: tLog, backup: tBackup, set: tSet, diag: tDiag })[TAB](m);
   window.scrollTo(0, 0);
 }
 
@@ -299,7 +299,7 @@ function tConn(m) {
     h("p", { class: "sec", text: "Claude Code قد يعرض أسماء Sonnet/Opus/Haiku؛ هذه الخريطة هي التي تحدد النموذج الفعلي في البوابة. سجل الطلبات يعرض الاسمين للمقارنة." }),
     ["haiku", "sonnet", "opus"].map(function (tier) {
       var uid = tierMap[tier] || "";
-      return h("div", { class: "row" }, h("b", { text: tier.toUpperCase() }), h("code", { text: uid ? selLabel(uid) : "غير معيّن — سيُستخدم النموذج الافتراضي" }));
+      return h("div", { class: "row" }, h("b", { text: tier.toUpperCase() }), h("code", { text: uid ? selLabel(uid) : "غير معيّن — طلبات هذه الفئة ستُرفض (model_not_found)" }));
     }),
     h("div", { class: "row" }, h("b", { text: "النموذج الافتراضي" }), h("code", { text: def || "غير محدد" })),
     h("div", { class: "row" }, h("b", { text: "الاحتياطي العام" }), h("code", { text: selLabel(s.fallbackModel) || "غير محدد" })),
@@ -326,9 +326,9 @@ function tConn(m) {
     h("h2", { text: "ما سيظهر في Claude Code" }),
     h("div", { class: "pillrow" },
       (S.combos || []).map(function (c) { return badge("🔀 " + c.name, "wn"); }).concat(
-        (S.models || []).filter(function (x) { return x.enabled; }).map(function (x) { return badge(mname(x), x.uid === s.defaultModel ? "ok" : ""); })
+        (S.models || []).filter(function (x) { return x.enabled && !x.hidden; }).map(function (x) { return badge(mname(x), x.uid === s.defaultModel ? "ok" : ""); })
       )),
-    h("p", { class: "sec", text: "النماذج غير المفعّلة لا تظهر. فعّلها من تبويب النماذج." })
+    h("p", { class: "sec", text: "النماذج المعطلة والمخفية لا تظهر. القائمة الكاملة والـaliases في تبويب Claude Code." })
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -416,6 +416,10 @@ function tProv(m) {
       paths.length ? h("div", { class: "mut", text: paths.join("  |  ") }) : null,
       p.lastTest && p.lastTest.at ? h("div", { class: "er",
         text: new Date(p.lastTest.at).toLocaleString("ar") + " — " + (p.lastTest.message || "") + (p.lastTest.ms ? " (" + fmtMs(p.lastTest.ms) + ")" : "") }) : null,
+      p.lastSync && p.lastSync.at ? h("div", { class: "mut",
+        text: "مزامنة النماذج: " + new Date(p.lastSync.at).toLocaleString("ar") + (p.lastSync.ok
+          ? (" — جديد: " + (p.lastSync.added || 0) + " | متغيّر: " + (p.lastSync.updated || 0) + " | الإجمالي: " + (p.lastSync.total || 0) + " | مكتشف: " + (p.lastSync.discovered || 0))
+          : (" — فشل: " + String(p.lastSync.error || "").slice(0, 120))) }) : null,
       h("div", null,
         btn("اختبار الاتصال", "g sm", async function () {
           toast("جاري اختبار الاتصال والمصادقة…");
@@ -434,7 +438,7 @@ function tProv(m) {
           var r = await post("/api/provider/fetch", { id: p.id });
           if (r.error) return toast("خطأ: " + String(r.error).slice(0, 120));
           if (r.state) S = r.state;
-          toast("جديد: " + r.added + " من " + r.total);
+          toast("جديد: " + (r.added || 0) + " | متغيّر: " + (r.updated || 0) + " | الإجمالي: " + (r.total || 0) + (r.pages > 1 ? (" | صفحات: " + r.pages) : ""));
           draw();
         }),
         btn("تعديل", "g", function () { EDP = p; draw(); }),
@@ -468,6 +472,10 @@ function providerForm() {
   var msgPath = h("input", { value: e.messagesPath || "", placeholder: "/v1/messages", dir: "ltr" });
   var modPath = h("input", { value: e.modelsPath || "", placeholder: "/models", dir: "ltr" });
   var clearKey = h("input", { type: "checkbox" });
+  var ccAlias = h("select", null,
+    h("option", { value: "", selected: e.ccAlias === undefined || e.ccAlias === null }, "ورا الإعداد العام"),
+    h("option", { value: "true", selected: e.ccAlias === true }, "تفعيل الكشف في Claude Code"),
+    h("option", { value: "false", selected: e.ccAlias === false }, "تعطيل الكشف لهذا المزود"));
   var preset = h("select", { onchange: function () {
     var x = PRESETS[this.value];
     if (!x) return;
@@ -497,6 +505,7 @@ function providerForm() {
         field("مسار النماذج", modPath))),
     h("label", { class: "chk" }, insecure, h("span", { text: "السماح بـ HTTP غير آمن (للشبكة المحلية فقط)" })),
     EDP ? h("label", { class: "chk" }, clearKey, h("span", { text: "مسح المفتاح المحفوظ" })) : null,
+    h("div", { class: "row" }, h("span", { text: "الكشف في Claude Code (Discovery Alias)" }), ccAlias),
     h("div", null,
       btn(EDP ? "حفظ التعديل" : "إضافة المزود", "", async function () {
         var body = {
@@ -505,7 +514,8 @@ function providerForm() {
           rpm: Number(rpm.value || 0), concurrency: Number(conc.value || 4),
           allowInsecure: insecure.checked,
           enabled: EDP ? EDP.enabled !== false : true,
-          chatPath: chatPath.value.trim(), messagesPath: msgPath.value.trim(), modelsPath: modPath.value.trim()
+          chatPath: chatPath.value.trim(), messagesPath: msgPath.value.trim(), modelsPath: modPath.value.trim(),
+          ccAlias: ccAlias.value === "" ? null : (ccAlias.value === "true")
         };
         if (key.value.trim()) body.apiKey = key.value.trim();
         if (clearKey.checked) body.clearKey = true;
@@ -516,6 +526,78 @@ function providerForm() {
       }),
       EDP ? btn("إلغاء", "g", function () { EDP = null; draw(); }) : null)
   );
+}
+
+/* ---------------- Claude Code Integration ---------------- */
+async function tCC(m) {
+  var r = await get("/api/cc/info");
+  if (!r || r.error) { m.appendChild(errorBox("تعذر تحميل معلومات Claude Code: " + apiErr(r))); return; }
+  var s = S.settings;
+
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "🤖 تكامل Claude Code" }),
+    h("div", { class: "row" }, h("span", { text: "Base URL" }), h("code", { text: r.baseUrl, dir: "ltr" }), btn("نسخ", "g sm", function () { copy(r.baseUrl); })),
+    h("div", { class: "row" }, h("span", { text: "Gateway Access Key" }),
+      badge(r.accessKeySet ? "مضبوط — لا يُعرض أبداً" : "غير مضبوط (أي نص يعمل)", r.accessKeySet ? "ok" : "wn")),
+    h("div", { class: "row" }, h("span", { text: "اكتشاف النماذج" }), badge(r.discovery ? "مفعّل" : "معطّل", r.discovery ? "ok" : "wn")),
+    h("div", { class: "row" }, h("span", { text: "النماذج المتوقعة في Claude Code" }), h("b", { text: String(r.expectedCount) })),
+    h("p", { class: "sec", text: "لا تضف /v1 إلى الرابط — Claude Code يضيف مسارات API بنفسه. التطبيق لا يعدّل إعدادات Claude Code على الجهاز تلقائياً (لا يملك هذه الصلاحية): انسخ القيم الجاهزة أدناه إلى settings.json أو متغيرات البيئة." })
+  ));
+
+  var disc = { on: !!r.discovery };
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "Discovery Aliases" }),
+    h("p", { class: "sec", text: "منتقي /model في Claude Code يعرض فقط المعرفات التي تبدأ بـ claude أو anthropic. عند التفعيل يُعرض كل نموذج مفعّل غير مخفي أيضاً تحت المعرف claude/<مزود>/<النموذج>؛ وعند الطلب يُفكّ الاسم ويُرسَل المعرف الأصلي تماماً إلى المزود. لكل مزود ونموذج تجاوزات أدق في بطاقتي المزود والنموذج." }),
+    h("div", { class: "row" },
+      checkboxRow("تفعيل الـaliases عالمياً", r.discovery, function (ev) { disc.on = ev.target.checked; }),
+      btn("حفظ", "g sm", async function () {
+        var rr = await post("/api/settings", { ccAliases: disc.on });
+        if (rr && rr.error) return toast(apiErr(rr));
+        S = rr; toast("تم الحفظ"); draw();
+      })),
+    (r.ccIds || []).length
+      ? h("div", { class: "pillrow" }, r.ccIds.map(function (id) { return badge(id); }))
+      : h("div", { class: "mut", text: "لا توجد نماذج ستظهر في Claude Code بعد. فعّل نماذج أو ارفع Discovery Aliases." })
+  ));
+
+  var tSel = {};
+  ["haiku", "sonnet", "opus"].forEach(function (k) {
+    tSel[k] = h("select", null, modelOptions((s.map || {})[k] || "", "— غير معيّن —", false, true));
+  });
+  var defSel = h("select", null, modelOptions(s.defaultModel || "", "— غير محدد —", false, true));
+  var tierRows = ["haiku", "sonnet", "opus"].map(function (k) {
+    var w = ((r.tiers || {})[k] || {}).wire || "";
+    return h("div", { class: "row" },
+      h("b", { text: k.toUpperCase() }),
+      h("code", { text: w || "(غير معيّن — طلبات هذه الفئة ستُرفض model_not_found)", dir: "ltr" }),
+      w ? btn("نسخ المتغير", "g sm", function () { copy("ANTHROPIC_DEFAULT_" + k.toUpperCase() + "_MODEL=" + w); }) : null);
+  });
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "الفئات (Haiku / Sonnet / Opus) والنموذج الافتراضي" }),
+    h("p", { class: "sec", text: "الأولوية عند حل اسم النموذج: 1) معرف صريح موجود في الكاتالوج 2) خريطة الفئة 3) النموذج الافتراضي — فقط عندما لا يرسل الطلب نموذجاً. اسم مجهول يُرفض بخطأ واضح ولا يحوَّل بصمت إلى الافتراضي. متغيرات ANTHROPIC_DEFAULT_*_MODEL ترسل المعرف مباشرة وتتجاوز الخريطة." }),
+    field("HAIKU", tSel.haiku), field("SONNET", tSel.sonnet), field("OPUS", tSel.opus),
+    field("النموذج الافتراضي", defSel),
+    h("div", null, btn("حفظ الفئات والافتراضي", "g", async function () {
+      var rr = await post("/api/settings", {
+        map: { haiku: tSel.haiku.value, sonnet: tSel.sonnet.value, opus: tSel.opus.value },
+        defaultModel: defSel.value
+      });
+      if (rr && rr.error) return toast(apiErr(rr));
+      S = rr; toast("تم الحفظ"); draw();
+    })),
+    h("div", { class: "sec" }, tierRows)
+  ));
+
+  var full = JSON.stringify({ env: r.env }, null, 2);
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "الإعدادات الجاهزة للنسخ" }),
+    h("p", { class: "sec", text: "الصق الكتلة في مفتاح env داخل settings.json الخاص بـClaude Code، أو صدّر المتغيرات في shell. المفتاح الحقيقي لا يُعرض هنا أبداً: استبدل <your-gateway-access-key> بمفتاح البوابة من الإعدادات، أو بأي نص إذا لم تضبط مفتاحاً. تسري المتغيرات عند بدء Claude Code فقط." }),
+    h("pre", { text: full, dir: "ltr" }),
+    h("div", { class: "row" },
+      btn("نسخ الإعدادات الكاملة", "g", function () { copy(full); }),
+      btn("نسخ Base URL", "g sm", function () { copy(r.baseUrl); }),
+      r.discovery ? btn("نسخ متغير Discovery", "g sm", function () { copy("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1"); }) : null)
+  ));
 }
 
 /* ---------------- 3) النماذج ---------------- */
@@ -712,6 +794,10 @@ function modelEditor() {
   var noImages = h("input", { type: "checkbox", checked: !!m.noImages });
   var noSystem = h("input", { type: "checkbox", checked: !!m.noSystem });
   var mergeRoles = h("input", { type: "checkbox", checked: !!m.mergeRoles });
+  var ccAlias = h("select", null,
+    h("option", { value: "", selected: m.ccAlias === undefined || m.ccAlias === null }, "ورا الإعداد العام"),
+    h("option", { value: "true", selected: m.ccAlias === true }, "تفعيل"),
+    h("option", { value: "false", selected: m.ccAlias === false }, "تعطيل"));
   return h("div", { class: "card", style: "border-color:#c8643f" },
     h("h2", { text: "تعديل: " + mname(m) }),
     h("div", { class: "grid" },
@@ -720,12 +806,14 @@ function modelEditor() {
     h("label", { class: "chk" }, noImages, h("span", { text: "لا ترسل صوراً (noImages)" })),
     h("label", { class: "chk" }, noSystem, h("span", { text: "دمج رسالة النظام في أول رسالة (noSystem)" })),
     h("label", { class: "chk" }, mergeRoles, h("span", { text: "دمج الأدوار المتتالية (mergeRoles)" })),
+    h("div", { class: "row" }, h("span", { text: "الكشف في Claude Code (Discovery Alias)" }), ccAlias),
     h("div", null,
       btn("حفظ", "", async function () {
         var patch = {
           alias: alias.value, kind: kind.value, ctx: Number(ctx.value || 0),
           price: { in: Number(pin.value || 0), out: Number(pout.value || 0) },
-          toolMode: toolMode.value, noImages: noImages.checked, noSystem: noSystem.checked, mergeRoles: mergeRoles.checked
+          toolMode: toolMode.value, noImages: noImages.checked, noSystem: noSystem.checked, mergeRoles: mergeRoles.checked,
+          ccAlias: ccAlias.value === "" ? null : (ccAlias.value === "true")
         };
         var r = await post("/api/model/update", { uid: m.uid, patch: patch });
         if (r.error) return toast(apiErr(r));

@@ -1,5 +1,6 @@
 package com.claudegateway.core;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -730,6 +731,116 @@ public class IntegrationTest {
         }
         assertNotNull(autoPid);
         assertNotNull(cfg.model(autoPid + "::auto-1"));
+    }
+
+    // ---------------------------------------------------- Claude Code integration (spec sections 2.3/2.4)
+
+    @Test
+    public void modelsListServesAliasesAndHidesDisabledAndHidden() throws Exception {
+        String u2 = addEnabledModel("mock-2");
+        String u3 = addEnabledModel("mock-3");
+        cfg.updateModel(u3, new JSONObject().put("hidden", true));
+        cfg.addManualModel(pid, "mock-4", ""); // stays disabled
+        cfg.upsertCombo(new JSONObject().put("name", "cc-combo")
+                .put("steps", new org.json.JSONArray().put(cfg.settings().optString("defaultModel")).put(u2)));
+
+        Resp r = call("GET", "/v1/models", null);
+        assertEquals(200, r.status);
+        JSONArray data = new JSONObject(r.body).getJSONArray("data");
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (int i = 0; i < data.length(); i++) {
+            String id = data.getJSONObject(i).optString("id");
+            assertFalse("duplicate id in /v1/models: " + id, ids.contains(id));
+            ids.add(id);
+        }
+        // Original ids of enabled, visible models.
+        assertTrue(ids.contains("mock-1"));
+        assertTrue(ids.contains("mock-2"));
+        // Discovery aliases.
+        assertTrue(ids.contains("claude/" + pid + "/mock-1"));
+        assertTrue(ids.contains("claude/" + pid + "/mock-2"));
+        assertTrue(ids.contains("claude/combo/" + comboIdOf("cc-combo")));
+        // Combo name is listed too.
+        assertTrue(ids.contains("cc-combo"));
+        // Disabled and hidden models never appear, in any form.
+        assertFalse(ids.contains("mock-3"));
+        assertFalse(ids.contains("claude/" + pid + "/mock-3"));
+        assertFalse(ids.contains("mock-4"));
+        assertFalse(ids.contains("claude/" + pid + "/mock-4"));
+    }
+
+    private String comboIdOf(String name) throws Exception {
+        JSONArray combos = cfg.combos();
+        for (int i = 0; i < combos.length(); i++) {
+            JSONObject c = combos.getJSONObject(i);
+            if (name.equals(c.optString("name"))) return c.optString("id");
+        }
+        throw new IllegalStateException("no combo " + name);
+    }
+
+    @Test
+    public void discoveryToggleControlsTheListing() throws Exception {
+        addEnabledModel("mock-2");
+        Resp off = call("POST", "/api/settings", new JSONObject().put("ccAliases", false).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, off.status);
+        Resp r = call("GET", "/v1/models", null);
+        assertFalse(r.body.contains("claude/"));
+        assertTrue(r.body.contains("mock-1")); // originals stay listed
+        Resp on = call("POST", "/api/settings", new JSONObject().put("ccAliases", true).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, on.status);
+        assertTrue(call("GET", "/v1/models", null).body.contains("claude/" + pid + "/mock-1"));
+    }
+
+    @Test
+    public void perProviderAndPerModelTogglesRefineListing() throws Exception {
+        addEnabledModel("mock-2");
+        // Provider level off: no aliases for its models.
+        call("POST", "/api/provider", new JSONObject().put("id", pid).put("ccAlias", false).toString(),
+                "x-admin-token", cfg.adminToken());
+        Resp r = call("GET", "/v1/models", null);
+        assertFalse(r.body.contains("claude/" + pid));
+        assertTrue(r.body.contains("mock-1"));
+        // Back to inherit, then model-level off for mock-1 only.
+        call("POST", "/api/provider", new JSONObject().put("id", pid).put("ccAlias", JSONObject.NULL).toString(),
+                "x-admin-token", cfg.adminToken());
+        call("POST", "/api/model/update", new JSONObject()
+                .put("uid", cfg.settings().optString("defaultModel"))
+                .put("patch", new JSONObject().put("ccAlias", false)).toString(),
+                "x-admin-token", cfg.adminToken());
+        r = call("GET", "/v1/models", null);
+        assertFalse(r.body.contains("claude/" + pid + "/mock-1"));
+        assertTrue("other models keep their alias", r.body.contains("claude/" + pid + "/mock-2"));
+    }
+
+    @Test
+    public void ccInfoEndpointShapeAndNoSecrets() throws Exception {
+        cfg.setAccessKey("super-secret-cc-key");
+        String uid = cfg.settings().optString("defaultModel");
+        cfg.applySettings(new JSONObject().put("map", new JSONObject().put("sonnet", uid)));
+        Resp r = call("GET", "/api/cc/info", null, "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject j = new JSONObject(r.body);
+        assertEquals("http://127.0.0.1:" + gwPort, j.optString("baseUrl"));
+        assertFalse("base url must not carry /v1", j.optString("baseUrl").contains("/v1"));
+        assertTrue(j.optBoolean("accessKeySet"));
+        assertTrue(j.optBoolean("discovery"));
+        JSONArray ccIds = j.getJSONArray("ccIds");
+        assertEquals(j.optInt("expectedCount"), ccIds.length());
+        for (int i = 0; i < ccIds.length(); i++) {
+            String id = ccIds.getString(i);
+            assertTrue("picker ids must start with claude/anthropic: " + id,
+                    id.startsWith("claude") || id.startsWith("anthropic"));
+        }
+        assertEquals("mock-1", j.getJSONObject("tiers").getJSONObject("sonnet").optString("wire"));
+        JSONObject env = j.getJSONObject("env");
+        assertEquals("mock-1", env.optString("ANTHROPIC_DEFAULT_SONNET_MODEL"));
+        assertEquals("<your-gateway-access-key>", env.optString("ANTHROPIC_API_KEY"));
+        assertFalse(r.body.contains("super-secret-cc-key"));
+        assertFalse(r.body.contains("sk-mock-test-key"));
+        assertFalse(r.body.contains(cfg.adminToken()));
+        assertFalse(r.body.contains("apiKeyEnc"));
     }
 
     @Test

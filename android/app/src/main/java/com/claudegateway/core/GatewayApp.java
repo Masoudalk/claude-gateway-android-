@@ -129,7 +129,7 @@ public final class GatewayApp implements Admin.Status {
                 return;
             }
             if (req.isGet() && "/v1/models".equals(p)) {
-                ex.sendJson(200, modelsList(), v1Headers());
+                ex.sendJson(200, gw.modelsList(), v1Headers());
                 return;
             }
         }
@@ -163,49 +163,7 @@ public final class GatewayApp implements Admin.Status {
         return h;
     }
 
-    private JSONObject modelsList() throws Exception {
-        JSONArray data = new JSONArray();
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        JSONArray combos = cfg.combos();
-        for (int i = 0; i < combos.length(); i++) {
-            JSONObject c = combos.optJSONObject(i);
-            if (c != null) addModel(data, seen, c.optString("name", ""));
-        }
-        JSONObject models = cfg.models();
-        java.util.Iterator<String> it = models.keys();
-        while (it.hasNext()) {
-            JSONObject m = models.optJSONObject(it.next());
-            if (m != null && m.optBoolean("enabled")) {
-                String alias = m.optString("alias", "");
-                addModel(data, seen, alias.isEmpty() ? m.optString("id") : alias);
-            }
-        }
-        if (data.length() == 0) {
-            JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
-            if (def != null) {
-                JSONObject c = def.optJSONObject("combo");
-                JSONObject m = def.optJSONObject("model");
-                if (c != null) addModel(data, seen, c.optString("name"));
-                else if (m != null) addModel(data, seen, m.optString("alias").isEmpty() ? m.optString("id") : m.optString("alias"));
-            }
-        }
-        JSONObject out = new JSONObject();
-        out.put("data", data);
-        out.put("has_more", false);
-        out.put("first_id", data.length() > 0 ? data.getJSONObject(0).optString("id") : JSONObject.NULL);
-        out.put("last_id", data.length() > 0 ? data.getJSONObject(data.length() - 1).optString("id") : JSONObject.NULL);
-        return out;
-    }
 
-    private static void addModel(JSONArray data, java.util.Set<String> seen, String id) throws Exception {
-        if (id == null || id.isEmpty() || !seen.add(id)) return;
-        JSONObject o = new JSONObject();
-        o.put("type", "model");
-        o.put("id", id);
-        o.put("display_name", id);
-        o.put("created_at", "2025-01-01T00:00:00Z");
-        data.put(o);
-    }
 
     /** MainActivity calls this after start failure to show one clean line. */
     public static String friendly(Throwable e) {

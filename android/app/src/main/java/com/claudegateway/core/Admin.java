@@ -109,6 +109,10 @@ public final class Admin {
                 ex.sendJson(200, cfg.diagnostics());
                 return;
             }
+            if ("/api/cc/info".equals(p)) {
+                ex.sendJson(200, ccInfo());
+                return;
+            }
             sendApiError(ex, 404, "not found");
             return;
         }
@@ -392,5 +396,59 @@ public final class Admin {
 
     public String dashboardHtml() throws Exception {
         return dashboard.html(cfg.adminToken());
+    }
+
+    /**
+     * Everything the Claude Code integration page needs. Never contains secrets: the access
+     * key is reported as set/unset only, and the ready-made env block carries a placeholder.
+     */
+    private JSONObject ccInfo() throws Exception {
+        JSONObject o = new JSONObject();
+        String base = "http://127.0.0.1:" + cfg.port();
+        o.put("baseUrl", base);
+        o.put("accessKeySet", !cfg.accessKey().isEmpty());
+        boolean cc = cfg.settings().optBoolean("ccAliases", true);
+        o.put("discovery", cc);
+        // Claude Code's /model picker only lists ids starting with claude or anthropic.
+        JSONArray ccIds = new JSONArray();
+        JSONArray listed = gw.modelsList().getJSONArray("data");
+        for (int i = 0; i < listed.length(); i++) {
+            String id = listed.getJSONObject(i).optString("id");
+            if (id.startsWith("claude") || id.startsWith("anthropic")) ccIds.put(id);
+        }
+        o.put("ccIds", ccIds);
+        o.put("expectedCount", ccIds.length());
+        JSONObject map = cfg.settings().getJSONObject("map");
+        JSONObject tiers = new JSONObject();
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            String sel = map.optString(k, "");
+            JSONObject t = new JSONObject();
+            t.put("sel", sel);
+            t.put("wire", wireId(sel));
+            tiers.put(k, t);
+        }
+        o.put("tiers", tiers);
+        o.put("defaultModel", cfg.settings().optString("defaultModel"));
+        JSONObject env = new JSONObject();
+        env.put("ANTHROPIC_BASE_URL", base);
+        env.put("ANTHROPIC_API_KEY", "<your-gateway-access-key>");
+        if (cc) env.put("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1");
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            String wire = wireId(map.optString(k, ""));
+            if (!wire.isEmpty()) env.put("ANTHROPIC_DEFAULT_" + k.toUpperCase(java.util.Locale.ROOT) + "_MODEL", wire);
+        }
+        o.put("env", env);
+        return o;
+    }
+
+    /** The id Claude Code should send for a selection: original model id, combo name, or "". */
+    private String wireId(String sel) throws Exception {
+        if (sel == null || sel.isEmpty()) return "";
+        if (sel.startsWith("c:")) {
+            JSONObject c = cfg.combo(sel.substring(2));
+            return c == null ? "" : c.optString("name", "");
+        }
+        JSONObject m = cfg.model(sel);
+        return m == null ? "" : m.optString("id", "");
     }
 }
