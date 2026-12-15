@@ -30,3 +30,6 @@ bash ./gradlew testDebugUnitTest lint assembleDebug
 The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
 Do not commit real API keys, keystores, or personal local configuration files.
+
+
+CI workflow trigger verified after Android SDK setup correction.
