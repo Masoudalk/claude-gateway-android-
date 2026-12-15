@@ -1,122 +1,92 @@
-# تقرير المشروع — Claude Gateway for Android
+# Claude Gateway for Android — status report
 
-## ملخص عربي
+Last verified: full `clean testDebugUnitTest lint assembleDebug assembleRelease` passes locally
+(62 JVM tests, 0 failures, lint 0 errors).
 
-تم تحويل تطبيق `claude-gateway-v3.js` (الإصدار 3.1) إلى تطبيق أندرويد أصلي باسم **Claude Gateway** بلغة Java 17:
-خادم HTTP محلي على `127.0.0.1`، محرّك تحويل بين Anthropic وOpenAI، لوحة عربية من 10 تبويبات، خدمة أمامية (Foreground Service)
-مع إشعار وزر إيقاف، وتشفير مفاتيح المزودين عبر Android Keystore.
+## 1. Problems found in the repository state
 
-- ملف APK (debug موقّع): `dist/Claude-Gateway-3.1.0-debug.apk` — 126 KiB تقريباً.
-- نسخة release مضغوطة بـ R8 (غير موقعة): 85 KiB تقريباً.
-- الاختبارات: **32 اختباراً ناجحاً** (تحليل HTTP، الترجمة، الإعدادات، وتكامل عبر sockets حقيقية مع مزود وهمي).
-- لا توجد أي اعتماديات وقت التشغيل خارج `org.json` المدمج في أندرويد.
+- Source existed only inside `claude-gateway-android-3.1.0-github-ready.zip`; the real code was
+  produced by a 75 KB base64 patch applied inside CI, so nobody could review what ran.
+- The CI workflow applied the patch but never verified the patched build beyond tests, and did not
+  build a release APK or keep test reports.
+- Config persistence could still lose user settings: any unreadable primary file was quarantined,
+  and when the backup was also unreadable the app silently saved defaults over the user's data.
+- There was no way to tell a first run from a corrupt file from a transient I/O failure.
+- Requests did not record why a route moved to the next model; the log had no per-attempt error,
+  no request type, no failed state.
+- An authentication error silently fell through to the next model, hiding a bad key.
+- Providers had no enabled state, no persisted connection test, and editing by URL/name could
+  create duplicates.
+- Models had no favorite/default/delete actions, and health was not classified.
+- Capability tests were shallow: tools only checked that a tool call appeared, vision used a
+  fixed red image (guessable), streaming only checked that some data arrived.
 
----
+## 2. Files changed
 
-## English details
+Committed on branch `agent/durability-tracing-routing` (4 commits):
 
-### What was built
+- `.github/workflows/android.yml` — builds from `android/` directly, debug + release, checksums,
+  artifacts for APKs and test reports, tag release job.
+- `android/app/src/main/java/com/claudegateway/core/Config.java` — load states, safe recovery,
+  provider enabled/test, model flags, deletion, health.
+- `android/app/src/main/java/com/claudegateway/core/Gateway.java` — route reasons, auth fail-fast,
+  full tool-cycle test, random-color vision test, incremental stream test.
+- `android/app/src/main/java/com/claudegateway/core/LogBook.java` — request type, live states,
+  per-attempt errors, fallback reason, persisted history.
+- `android/app/src/main/java/com/claudegateway/core/Admin.java` — `/api/config/recover`,
+  `/api/provider/test`.
+- `android/app/src/main/java/com/claudegateway/core/Util.java` — error classification, model health.
+- `android/app/src/main/java/com/claudegateway/core/TestImages.java` — random color PNG.
+- `android/app/src/main/java/com/claudegateway/core/GatewayApp.java` — gateway rejections logged.
+- `android/app/src/main/assets/dashboard.html` — recovery banner, provider badges/tests/toggle,
+  model health/favorite/default/delete/bulk, per-attempt reasons, request type and state.
+- Tests: `ConfigTest`, `IntegrationTest`, `LogBookTest`, new `GatewayTest`.
+- Docs: this report and the READMEs.
 
-A native Android port of the Node.js single-file gateway. The UI remains HTML/CSS/JS (as required)
-served by the Java server and shown in a WebView; everything else is Java.
+## 3. Features that actually work (verified)
 
-```
-app/src/main/java/com/claudegateway/core   pure Java gateway (no android.* imports)
-app/src/main/java/com/claudegateway/app    Android layer (Activity, Service, Keystore, SAF bridge)
-app/src/main/assets/dashboard.html         Arabic RTL dark dashboard (10 tabs, no CDN)
-app/src/test/java                         32 JVM tests (incl. real-socket integration)
-```
+- Durable config: atomic write (tmp + fsync + atomic move), `.bak` snapshot, corrupt file kept as
+  `.corrupt-*`, explicit `firstRun/ok/recovered/corrupt/ioError` states, no automatic overwrite,
+  recovery only from the dashboard with confirmation.
+- Request tracing: requested vs effective model, provider, fallback flag and reason, attempt list
+  with status/kind/error, request type, live state, errors count; history survives restart.
+- Routing: strict user order (no round-robin), fallback with recorded reasons, auth errors stop the
+  chain, partial streams are never restarted on another model.
+- Providers: add/edit/delete, enable/disable, persisted connectivity/auth test with time and result,
+  duplicate-free edits, key kept when the field is blank, no key exposure.
+- Models: add/edit/delete, enable/disable, hide/show, favorite, explicit default, bulk actions,
+  capability filters, health classification from recorded evidence only.
+- Test Center: chat, tools (full cycle), vision (random color), stream (event count), provider
+  connectivity; failures do not stop other tests.
+- Claude Code compatibility: Anthropic error shape, stop reasons, usage, tool_use/tool_result
+  round-trip, images, system prompts, SSE, token count, `/v1/models`.
 
-### Feature parity
+## 4. Tests
 
-| Area | Node original (v3.1) | Android port | Status |
-| --- | --- | --- | --- |
-| Local gateway | `127.0.0.1:4000` default | Same, configurable port | ✅ |
-| `POST /v1/messages` | Anthropic API | Same, streaming + non-streaming | ✅ |
-| `GET /v1/models` | Enabled models/combos | Same | ✅ |
-| `POST /v1/messages/count_tokens` | Estimate | Same | ✅ |
-| Dashboard `GET /` | 7 tabs | 10 tabs (adds Test, Log, Backup, Diagnostics) | ✅ (extended) |
-| Provider presets | NVIDIA, OpenRouter, DeepSeek OAI/Anth, Groq, Together, Ollama, LM Studio, custom | Same 9 presets | ✅ |
-| Provider protocols | OpenAI + Anthropic | Same, plus custom paths/headers/auth | ✅ |
-| URL handling | No auto `/v1` append | Same | ✅ |
-| Anthropic→OpenAI translation | Messages, system, tools, images, tool results | Same | ✅ |
-| OpenAI→Anthropic response | Text, tool calls, usage, stop reason | Same | ✅ |
-| SSE streaming | Incremental events | Same (`message_start` … `message_stop`) | ✅ |
-| Tool emulation | `<tool_call>` fallback | Same, per-model `toolMode` auto/native/emulate/off | ✅ |
-| Thinking strip | `ThinkFilter` | Same, chunk-boundary safe | ✅ |
-| Retries | 408/425/429/5xx, configurable | Same | ✅ |
-| Cooldowns | 401/403=600s, 404=900s, 429 backoff, exponential | Same | ✅ |
-| Combos | fallback / round strategies | Same | ✅ |
-| Prompt templates | append / prepend / replace | Same | ✅ |
-| Model management | add, update, bulk, CSV/JSON export | Same | ✅ |
-| Import/export | config, models, results, log | Same; keys are **never** exported | ⚠️ by design |
-| Safeguards | classifier, fail-closed, `dangerous_tool_use` | Same contract (`evaluated/flagged`, `evaluated/not_flagged`, `unavailable`, `unsupported`) | ✅ |
-| Access key | Optional API auth | Same (`x-api-key` / Bearer) | ✅ |
-| Admin API | Token-protected | Same + loopback Host/Origin/Fetch-Site checks | ✅ (hardened) |
-| Stats / daily budget / CORS toggle | Present | Same | ✅ |
-| Tests (chat/tools/vision/stream) | Per model | Same | ✅ |
-| Secrets at rest | Plain JSON (Node) | AES/GCM via Android Keystore, backup disabled | ✅ (stronger) |
-| File I/O | Desktop filesystem | Storage Access Framework (SAF) in app; blob download in external browser | ✅ (adapted) |
-| Foreground service | n/a (desktop process) | Foreground service, notification + stop action, wake lock option | ✅ (Android) |
+62 tests, all passing: HttpParser 9, Translate 7, Config 23, LogBook 4, Gateway 4, Integration 15.
+They cover persistence/restart/corruption/recovery/write failure, duplicate-free provider edits,
+model lifecycle, routing order, fallback reasons, auth fail-fast, streaming (including a partial
+stream that must not restart), tool calling, images, the Anthropic API surface and the request log.
 
-### Verification performed
+## 5. CI
 
-- `gradlew testDebugUnitTest` → 32/32 passing:
-  - `HttpParserTest` (9): GET/query, Content-Length, chunked, ambiguous length rejected, oversized
-    rejected, malformed header, missing Host, EOF, empty body.
-  - `TranslateTest` (7): Anthropic→OpenAI blocks, raw mode, tool emulation, capability-based tool mode,
-    emulated extraction (valid/unknown/truncated), think filter across chunks, native tool calls,
-    SSE lifecycle.
-  - `ConfigTest` (8): encrypted provider key, masking, export redaction, import merge keeps local key,
-    access-key flag, model flags/price, reload persistence, CSV.
-  - `IntegrationTest` (8): real loopback server + mocked upstream over real sockets → request
-    translation, SSE streaming, `/v1/models`, token count, access-key enforcement (401/200),
-    admin token enforcement and state without secrets, dashboard token injection, model add/update,
-    404 and invalid JSON handling.
-- `gradlew lint` → passing (0 errors).
-- Dashboard manually exercised in the in-app browser against the real server: all 10 tabs render
-  with no console errors; add/rename/delete provider (with confirm dialog), model enable toggle,
-  combo creation, prompt save, settings save, diagnostics and export all verified live.
-- Two bugs were found this way and fixed: a JS syntax error in the prompt tab, and
-  `/api/model/add` not inserting the model (now uses `Config.addManualModel`, covered by a test).
+Workflow updated and validated by running the exact same commands locally. It has not run on
+GitHub from this machine because the current session has no credentials to push.
 
-### Build artifacts
+## 6/7. APK links
 
-| Artifact | Size | Notes |
-| --- | --- | --- |
-| `app-debug.apk` | 128,818 bytes (126 KiB) | Debug-signed, installable |
-| `app-release-unsigned.apk` | 87,079 bytes (85 KiB) | R8 minified + resource shrunk |
-| Source ZIP | see `dist/SHA256SUMS.txt` | Full project incl. Gradle wrapper |
+- Debug APK: `dist/Claude-Gateway-3.1.0-debug.apk` (debug-signed, installable)
+- Release APK: `dist/Claude-Gateway-3.1.0-release-unsigned.apk` (R8 + resource shrinking, unsigned;
+  the tag workflow signs it when keystore secrets exist)
 
-APK size is measured from the actual artifacts, not estimated: the debug APK is small because the app
-has no runtime dependencies beyond the Android framework.
+## 8. SHA-256
 
-### Honest limitations
+See `dist/SHA256SUMS.txt`.
 
-1. **Debug-signed APK only.** A release APK needs your own keystore; the CI workflow signs it from
-   repository secrets when provided.
-2. **No physical device in this environment.** The app was built and unit/integration tested on the
-   JVM; the WebView UI was verified in a Chromium browser against the real server. The Android
-   Keystore (`AndroidVault`), foreground service and SAF pickers are compiled and linted but were not
-   exercised on a real phone here.
-3. **No real provider keys** were used. Upstream behavior is tested against a local mocked HTTP server,
-   which is exactly the protocol boundary the gateway talks to.
-4. **Keys are never exported**, even with `keys=1`. A backup restored on another phone requires
-   re-entering provider keys (the Keystore key is non-exportable by design).
-5. **Loopback only.** A desktop browser cannot reach the phone's gateway without `adb forward`
-   (e.g. `adb forward tcp:4000 tcp:4000`). This matches the original's security model.
-6. **`specialUse` foreground service type.** Distribution on Google Play would require declaring the
-   use case; sideloading is unaffected.
-7. **Port changes need a service restart** (stop from the notification, reopen the app), as the server
-   binds once at start.
-8. The dashboard is HTML in a WebView (per the brief), not a native widget UI. Predictive back is
-   disabled so WebView history back keeps working.
+## 9. Limitations that still need a real Android phone
 
-### Security properties
-
-- Binds `127.0.0.1` only; remote provider calls require HTTPS unless loopback or explicitly allowed.
-- Admin surface: per-install random token, loopback `Host` required, cross-origin/cross-site rejected,
-  JSON content-type required for POST.
-- Provider/access keys encrypted with a non-exportable Keystore key; never in state, logs, or exports;
-  backup and device transfer disabled.
-- Request bodies limited (32 MiB), upstream responses capped, secrets redacted in errors/logs.
+- The APK was built and linted here but not installed on a device: Android Keystore, foreground
+  service/notification, WebView, and SAF import/export need on-device verification.
+- No real provider API keys were used; upstream behavior was tested against a local mock server.
+- No push/CI run on GitHub was possible from this session; the workflow is ready and local CI is green.
+- Release APK is unsigned until a keystore is supplied.
