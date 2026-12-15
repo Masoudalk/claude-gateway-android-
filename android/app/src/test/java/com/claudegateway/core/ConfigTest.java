@@ -6,9 +6,11 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -226,5 +228,114 @@ public class ConfigTest {
         String csv = c.modelsCsv();
         assertTrue(csv.startsWith("\ufeffprovider,id,alias"));
         assertTrue(csv.contains("chat_ok"));
+    }
+
+    @Test
+    public void firstRunIsExplicitAndCreatesConfig() throws Exception {
+        Config c = open();
+        assertEquals("firstRun", c.loadState());
+        assertTrue(new File(tmp.getRoot(), "config.json").isFile());
+    }
+
+    @Test
+    public void corruptPrimaryWithoutBackupIsNeverOverwritten() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        byte[] junk = "{broken".getBytes(StandardCharsets.UTF_8);
+        java.nio.file.Files.write(f.toPath(), junk);
+
+        Config c = new Config(f, new FakeVault());
+        c.load();
+        assertEquals("corrupt", c.loadState());
+        assertEquals(0, c.providers().length());
+        // The damaged file stays byte-identical: no silent reset to defaults without consent.
+        assertArrayEquals(junk, java.nio.file.Files.readAllBytes(f.toPath()));
+        assertFalse(new File(f.getAbsolutePath() + ".bak").isFile());
+    }
+
+    @Test
+    public void transientReadFailureKeepsFilesUntouched() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        Config a = new Config(f, new FakeVault());
+        a.load();
+        provider(a, "sk-transient-12345678");
+        a.markDirty();
+        byte[] before = java.nio.file.Files.readAllBytes(f.toPath());
+
+        Config b = new Config(f, new FakeVault());
+        b.setReader(new Config.FileReader() {
+            @Override
+            public JSONObject read(File source) throws Exception {
+                throw new IOException("simulated transient I/O failure");
+            }
+        });
+        b.load();
+        assertEquals("ioError", b.loadState());
+        assertEquals(0, b.providers().length());
+        assertArrayEquals(before, java.nio.file.Files.readAllBytes(f.toPath()));
+        assertFalse(new File(f.getAbsolutePath() + ".bak").isFile() && f.lastModified() == 0);
+    }
+
+    @Test
+    public void oversizedPrimaryIsTreatedAsCorruptNotFirstRun() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        byte[] big = new byte[(int) (16L * 1024 * 1024 + 1)];
+        java.util.Arrays.fill(big, (byte) 'x');
+        java.nio.file.Files.write(f.toPath(), big);
+
+        Config c = new Config(f, new FakeVault());
+        c.load();
+        assertEquals("corrupt", c.loadState());
+        assertEquals(big.length, f.length());
+    }
+
+    @Test
+    public void recoverBackupAndFreshAreExplicitActions() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        File bak = new File(f.getAbsolutePath() + ".bak");
+        Config a = new Config(f, new FakeVault());
+        a.load();
+        provider(a, "sk-explicit-recovery-1");
+        a.markDirty();
+        byte[] goodBackup = java.nio.file.Files.readAllBytes(bak.toPath());
+        java.nio.file.Files.write(f.toPath(), "{broken".getBytes(StandardCharsets.UTF_8));
+        java.nio.file.Files.write(bak.toPath(), "{also-broken".getBytes(StandardCharsets.UTF_8));
+
+        Config c = new Config(f, new FakeVault());
+        c.load();
+        assertEquals("corrupt", c.loadState());
+        assertTrue(c.backupAvailable());
+
+        java.nio.file.Files.write(bak.toPath(), goodBackup);
+        JSONObject health = c.recover("backup");
+        assertEquals("recovered", health.optString("state"));
+        assertEquals(1, c.providers().length());
+        assertTrue(health.optString("quarantined").length() > 0);
+
+        JSONObject fresh = c.recover("fresh");
+        assertEquals("firstRun", fresh.optString("state"));
+        assertEquals(0, c.providers().length());
+    }
+
+    @Test
+    public void saveFailureKeepsPrimaryAndReportsError() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        Config c = open();
+        provider(c, "sk-save-fail-123456");
+        c.markDirty();
+        JSONObject before = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+        f.setWritable(false);
+        try {
+            c.setAccessKey("changed-during-failure");
+            c.save();
+        } finally {
+            f.setWritable(true);
+        }
+        assertFalse(c.saveError() == null || c.saveError().isEmpty());
+        JSONObject after = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+        assertEquals(before.toString(), after.toString());
+
+        c.save();
+        assertTrue(c.saveError() == null || c.saveError().isEmpty());
+        assertFalse(c.health().optBoolean("dirty"));
     }
 }

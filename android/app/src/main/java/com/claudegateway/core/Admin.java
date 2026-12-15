@@ -139,6 +139,16 @@ public final class Admin {
             ex.sendJson(200, ok());
             return;
         }
+        if ("/api/config/recover".equals(p)) {
+            try {
+                cfg.recover(b.optString("action", ""));
+            } catch (Exception e) {
+                sendApiError(ex, 400, Util.redact(e.getMessage()));
+                return;
+            }
+            sendState(ex);
+            return;
+        }
         if ("/api/provider".equals(p)) {
             try {
                 cfg.upsertProvider(b);

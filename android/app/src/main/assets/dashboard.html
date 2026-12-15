@@ -234,6 +234,30 @@ function draw() {
 function tConn(m) {
   var s = S.settings, st = S.stats, def = selLabel(s.defaultModel);
   var up = S.running;
+  var health = S.configHealth || {};
+  var hstate = health.state || "ok";
+  if (hstate === "corrupt" || hstate === "ioError" || health.saveError) {
+    m.appendChild(h("div", { class: "errbox" },
+      h("b", { text: hstate === "corrupt" ? "⚠ ملف الإعدادات تالف — لم تُستبدل بياناتك تلقائياً." : "⚠ تعذر حفظ/قراءة الإعدادات." }),
+      h("div", { class: "mut", text: health.error || health.saveError || "" }),
+      h("div", { class: "sec", text: hstate === "corrupt" ? "اختر: استعادة النسخة الاحتياطية، أو البدء بإعدادات جديدة (سيُحفظ الملف التالف باسم .corrupt)." : "أوقف التطبيق وأعد فتحه؛ لا تُكتب إعدادات افتراضية فوق بياناتك." }),
+      h("div", null,
+        health.backupAvailable ? btn("استعادة النسخة الاحتياطية", "g", async function () {
+          if (!confirm("استعادة آخر نسخة احتياطية سليمة؟")) return;
+          var r = await post("/api/config/recover", { action: "backup" });
+          if (r.error) return toast(apiErr(r));
+          S = r; toast("تمت الاستعادة"); draw();
+        }) : null,
+        hstate !== "ioError" ? btn("بدء إعدادات جديدة", "r", async function () {
+          if (!confirm("سيتم الاحتفاظ بالملف التالف تحت اسم .corrupt وبدء إعدادات فارغة. متابعة؟")) return;
+          var r = await post("/api/config/recover", { action: "fresh" });
+          if (r.error) return toast(apiErr(r));
+          S = r; toast("تم البدء من جديد"); draw();
+        }) : null)
+    ));
+  } else if (hstate === "recovered") {
+    m.appendChild(h("div", { class: "card tight" }, h("small", { text: "✅ تم استعادة الإعدادات من النسخة الاحتياطية بعد تلف الملف الأساسي." })));
+  }
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "حالة البوابة" }),
     h("div", { class: "stat" },

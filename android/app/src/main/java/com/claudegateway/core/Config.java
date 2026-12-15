@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -30,6 +31,32 @@ public final class Config {
     private final Map<String, String> keyCache = new HashMap<>();
     private JSONObject root;
     private volatile boolean dirty;
+    private volatile String loadState = "ok";
+    private volatile String loadError = "";
+    private volatile String saveError = "";
+    private volatile boolean backupAvailable;
+    private volatile String quarantinedPath = "";
+
+    /** Test seam: lets tests simulate a transient read failure without touching the filesystem. */
+    interface FileReader {
+        JSONObject read(File f) throws Exception;
+    }
+
+    private FileReader reader = new FileReader() {
+        @Override
+        public JSONObject read(File f) throws Exception {
+            return readConfigFile(f);
+        }
+    };
+
+    void setReader(FileReader r) {
+        this.reader = r == null ? new FileReader() {
+            @Override
+            public JSONObject read(File f) throws Exception {
+                return readConfigFile(f);
+            }
+        } : r;
+    }
 
     public Config(File file, Vault vault) {
         this.file = file;
@@ -112,34 +139,164 @@ public final class Config {
     public void load() throws JSONException {
         synchronized (lock) {
             JSONObject parsed = null;
-            if (file != null && file.isFile()) {
-                try {
-                    parsed = readConfigFile(file);
-                } catch (Exception e) {
-                    File bad = new File(file.getAbsolutePath() + ".corrupt-" + System.currentTimeMillis());
-                    try { Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING); }
-                    catch (Exception ignored) { file.renameTo(bad); }
+            boolean primaryExists = file != null && file.isFile();
+            File backup = file == null ? null : new File(file.getAbsolutePath() + ".bak");
+            boolean backupExists = backup != null && backup.isFile();
+            backupAvailable = backupExists;
+            String error = "";
+            boolean corrupt = false;
+
+            if (primaryExists) {
+                Exception lastIo = null;
+                for (int i = 0; i < 3 && parsed == null; i++) {
+                    try {
+                        parsed = reader.read(file);
+                    } catch (org.json.JSONException pe) {
+                        corrupt = true;
+                        error = String.valueOf(pe.getMessage());
+                        break;
+                    } catch (IOException | IllegalStateException e) {
+                        // Size/incomplete reads are structural problems, not transient ones.
+                        if (e instanceof IllegalStateException) {
+                            corrupt = true;
+                            error = String.valueOf(e.getMessage());
+                            break;
+                        }
+                        lastIo = e;
+                    } catch (Exception e) {
+                        lastIo = e;
+                    }
+                }
+                if (parsed == null && !corrupt) {
+                    // Transient read failure: leave every file untouched and never write defaults over it.
+                    loadState = "ioError";
+                    loadError = lastIo == null ? "read failed" : String.valueOf(lastIo.getMessage());
+                    root = defaults();
+                    normalize();
+                    dirty = false;
+                    return;
                 }
             }
-            // Recover the last known-good snapshot instead of silently replacing a damaged file with defaults.
-            if (parsed == null && file != null) {
-                File backup = new File(file.getAbsolutePath() + ".bak");
-                if (backup.isFile()) {
-                    try { parsed = readConfigFile(backup); }
+
+            if (parsed != null) {
+                loadState = "ok";
+            } else if (primaryExists || backupExists) {
+                // A structurally damaged primary is kept on disk until we know a backup can replace it.
+                if (backupExists) {
+                    try { parsed = reader.read(backup); }
                     catch (Exception ignored) { parsed = null; }
+                    if (parsed != null && primaryExists) {
+                        File bad = new File(file.getAbsolutePath() + ".corrupt-" + System.currentTimeMillis());
+                        try {
+                            Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                            quarantinedPath = bad.getAbsolutePath();
+                        } catch (Exception ignored) {
+                            // Even if the move fails, the recovered copy is written atomically below.
+                        }
+                    }
                 }
+                loadState = parsed != null ? "recovered" : "corrupt";
+                if (parsed == null) loadError = error.isEmpty() ? "config file and backup are unreadable" : error;
+            } else {
+                loadState = "firstRun";
             }
+
             root = defaults();
-            boolean migrated = false;
-            if (parsed != null && parsed.optJSONArray("providers") != null) {
-                migrated = merge(parsed);
-            } else if (parsed != null && parsed.has("apiKey")) {
-                migrated = migrateV1(parsed);
+            if (parsed != null) {
+                if (parsed.optJSONArray("providers") != null) {
+                    merge(parsed);
+                } else if (parsed.has("apiKey")) {
+                    migrateV1(parsed);
+                }
             }
             normalize();
-            dirty = true;
-            saveLocked();
+            if (parsed != null || "firstRun".equals(loadState)) {
+                dirty = true;
+                saveLocked();
+            } else {
+                // Corrupt with no usable backup: serve defaults in memory, but do not overwrite the user's data.
+                dirty = false;
+            }
         }
+    }
+
+    /** Recovers from the backup copy, or starts fresh, only on an explicit user action. */
+    public JSONObject recover(String action) throws JSONException {
+        synchronized (lock) {
+            if (file != null) {
+                File backup = new File(file.getAbsolutePath() + ".bak");
+                if ("backup".equals(action)) {
+                    if (!backup.isFile()) throw new JSONException("no backup available");
+                    JSONObject parsed;
+                    try {
+                        parsed = reader.read(backup);
+                    } catch (Exception e) {
+                        throw new JSONException("backup unreadable: " + e.getMessage());
+                    }
+                    if (file.isFile() && "corrupt".equals(loadState)) {
+                        File bad = new File(file.getAbsolutePath() + ".corrupt-" + System.currentTimeMillis());
+                        try {
+                            Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                            quarantinedPath = bad.getAbsolutePath();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    root = defaults();
+                    if (parsed.optJSONArray("providers") != null) merge(parsed);
+                    else if (parsed.has("apiKey")) migrateV1(parsed);
+                    normalize();
+                    loadState = "recovered";
+                    loadError = "";
+                    dirty = true;
+                    saveLocked();
+                } else if ("fresh".equals(action)) {
+                    if (file.isFile()) {
+                        File bad = new File(file.getAbsolutePath() + ".corrupt-" + System.currentTimeMillis());
+                        try { Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING); }
+                        catch (Exception ignored) {}
+                    }
+                    root = defaults();
+                    normalize();
+                    loadState = "firstRun";
+                    loadError = "";
+                    dirty = true;
+                    saveLocked();
+                } else {
+                    throw new JSONException("action must be backup or fresh");
+                }
+            }
+            return health();
+        }
+    }
+
+    public String loadState() {
+        return loadState;
+    }
+
+    public String loadError() {
+        return loadError;
+    }
+
+    public String saveError() {
+        return saveError;
+    }
+
+    public boolean backupAvailable() {
+        return backupAvailable;
+    }
+
+    public JSONObject health() {
+        JSONObject h = new JSONObject();
+        try {
+            h.put("state", loadState);
+            h.put("error", loadError);
+            h.put("saveError", saveError);
+            h.put("backupAvailable", backupAvailable);
+            h.put("quarantined", quarantinedPath);
+            h.put("dirty", dirty);
+        } catch (JSONException ignored) {
+        }
+        return h;
     }
 
     private static JSONObject readConfigFile(File source) throws Exception {
@@ -384,9 +541,11 @@ public final class Config {
                 }
             }
             dirty = false;
+            saveError = "";
         } catch (Exception e) {
-            // Keep running with in-memory config; the caller sees failure via isDirty().
+            // Keep running with in-memory config; the dashboard shows the failure via health().
             dirty = true;
+            saveError = String.valueOf(e.getMessage());
         }
     }
 
@@ -1080,6 +1239,7 @@ public final class Config {
         o.put("now", System.currentTimeMillis());
         o.put("baseUrl", "http://127.0.0.1:" + port);
         o.put("persistencePending", dirty);
+        o.put("configHealth", health());
 
         JSONArray provs = new JSONArray();
         JSONArray src = root.getJSONArray("providers");
