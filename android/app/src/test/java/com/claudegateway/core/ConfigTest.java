@@ -323,16 +323,19 @@ public class ConfigTest {
         provider(c, "sk-save-fail-123456");
         c.markDirty();
         JSONObject before = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
-        f.setWritable(false);
+        // Make the temp path unusable: the write must fail on every OS, not just where a
+        // read-only target blocks a rename (Windows) but not a directory rename (Linux).
+        File tmpPath = new File(f.getAbsolutePath() + ".tmp");
+        assertTrue(tmpPath.mkdir() || tmpPath.isDirectory());
         try {
             c.setAccessKey("changed-during-failure");
             c.save();
+            assertFalse(c.saveError() == null || c.saveError().isEmpty());
+            JSONObject after = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+            assertEquals(before.toString(), after.toString());
         } finally {
-            f.setWritable(true);
+            assertTrue(tmpPath.delete() || !tmpPath.exists());
         }
-        assertFalse(c.saveError() == null || c.saveError().isEmpty());
-        JSONObject after = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
-        assertEquals(before.toString(), after.toString());
 
         c.save();
         assertTrue(c.saveError() == null || c.saveError().isEmpty());
