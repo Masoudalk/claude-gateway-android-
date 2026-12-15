@@ -48,4 +48,44 @@ public class LogBookTest {
         assertEquals(0, second.toJson().length());
         assertFalse(second.activeJson().length() > 0);
     }
+
+    @Test
+    public void fallbackReasonsAndRequestTypeAreRecorded() throws Exception {
+        File f = new File(tmp.getRoot(), "requests.json");
+        LogBook log = new LogBook(f);
+        String id = log.begin("claude-sonnet-4-5", false);
+        log.kind(id, false, true, false);
+        JSONObject a = new JSONObject().put("alias", "Kimi").put("provider", "p1");
+        JSONObject b = new JSONObject().put("alias", "GLM").put("provider", "p2");
+        log.attempt(id, a, 1, 2);
+        log.failAttempt(id, 429, "rate_limit", "tokens per minute exceeded");
+        log.attempt(id, b, 2, 2);
+        log.complete(id, 200, 900, "ok", 10, 20, 0.01);
+
+        JSONObject row = new LogBook(f).toJson().getJSONObject(0);
+        assertEquals("tools", row.optString("type"));
+        assertTrue(row.optBoolean("hasTools"));
+        assertTrue(row.optBoolean("fallback"));
+        assertEquals(1, row.optInt("errors"));
+        assertTrue(row.optString("fallbackReason").contains("rate_limit"));
+        JSONObject failed = row.getJSONArray("attempts").getJSONObject(0);
+        assertEquals(429, failed.optInt("status"));
+        assertEquals("rate_limit", failed.optString("kind"));
+        assertTrue(failed.optString("error").contains("tokens per minute"));
+        assertEquals("GLM", row.optString("model"));
+        assertEquals("claude-sonnet-4-5", row.optString("requestedModel"));
+    }
+
+    @Test
+    public void failedRequestIsMarkedFailedAndStreamingStateIsLive() throws Exception {
+        LogBook log = new LogBook();
+        String id = log.begin("m", true);
+        log.attempt(id, new JSONObject().put("id", "m1"), 1, 1);
+        log.markStreaming(id);
+        JSONObject live = log.activeJson().getJSONObject(0);
+        assertEquals("streaming", live.optString("state"));
+        assertEquals("streaming", live.optString("type"));
+        log.complete(id, 529, 2500, "stalled", 0, 0, 0);
+        assertEquals("failed", log.toJson().getJSONObject(0).optString("state"));
+    }
 }

@@ -36,8 +36,11 @@ public class IntegrationTest {
     private GatewayApp app;
     private Config cfg;
     private int gwPort;
+    private String pid;
     private final AtomicReference<String> lastUpstreamBody = new AtomicReference<>("");
     private final AtomicReference<String> lastUpstreamPath = new AtomicReference<>("");
+    private final java.util.concurrent.ConcurrentLinkedQueue<String> forced = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final java.util.concurrent.atomic.AtomicInteger upstreamCalls = new java.util.concurrent.atomic.AtomicInteger();
 
     private static final class FakeVault implements Vault {
         @Override
@@ -67,6 +70,7 @@ public class IntegrationTest {
         p.put("apiKey", "sk-mock-test-key");
         JSONObject prov = cfg.upsertProvider(p);
         String pid = prov.optString("id");
+        this.pid = pid;
 
         JSONObject m = cfg.addManualModel(pid, "mock-1", "");
         String uid = m.optString("uid");
@@ -133,6 +137,30 @@ public class IntegrationTest {
             }
             String body = new String(bodyBuf.toByteArray(), StandardCharsets.UTF_8);
             lastUpstreamBody.set(body);
+            upstreamCalls.incrementAndGet();
+
+            String forcedSpec = forced.poll();
+            if (forcedSpec != null) {
+                OutputStream os = s.getOutputStream();
+                if (forcedSpec.startsWith("SSE_PARTIAL")) {
+                    String partial = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":"
+                            + "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}\n\n";
+                    byte[] out = partial.getBytes(StandardCharsets.UTF_8);
+                    os.write(("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+                            .getBytes(StandardCharsets.ISO_8859_1));
+                    os.write(out);
+                    os.flush();
+                    return;
+                }
+                int sp = forcedSpec.indexOf(' ');
+                int status = Integer.parseInt(forcedSpec.substring(0, sp));
+                byte[] out = forcedSpec.substring(sp + 1).getBytes(StandardCharsets.UTF_8);
+                os.write(("HTTP/1.1 " + status + " Error\r\ncontent-type: application/json\r\ncontent-length: "
+                        + out.length + "\r\nconnection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                os.write(out);
+                os.flush();
+                return;
+            }
 
             String type;
             String text;
@@ -219,8 +247,68 @@ public class IntegrationTest {
     }
 
     private String messageBody(boolean stream) {
-        return "{\"model\":\"claude-sonnet-4\",\"max_tokens\":64,\"stream\":" + stream
+        return messageBody(stream, "claude-sonnet-4");
+    }
+
+    private String messageBody(boolean stream, String model) {
+        return "{\"model\":\"" + model + "\",\"max_tokens\":64,\"stream\":" + stream
                 + ",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}";
+    }
+
+    /** Builds a two-model fallback route in the order the user chose: default model, then Backup. */
+    private void chain() throws Exception {
+        String first = cfg.settings().optString("defaultModel");
+        JSONObject m2 = cfg.addManualModel(pid, "mock-2", "Backup");
+        cfg.updateModel(m2.optString("uid"), new JSONObject().put("enabled", true));
+        JSONObject combo = new JSONObject().put("name", "chain").put("strategy", "fallback")
+                .put("steps", new org.json.JSONArray().put(first).put(m2.optString("uid")));
+        cfg.upsertCombo(combo);
+    }
+
+    private JSONObject lastLogEntry() throws Exception {
+        Resp r = call("GET", "/api/log", null, "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        return new JSONObject(r.body).getJSONArray("log").getJSONObject(0);
+    }
+
+    @Test
+    public void authFailureStopsTheRouteAndIsNotHiddenByFallback() throws Exception {
+        chain();
+        forced.add("401 {\"error\":{\"message\":\"invalid api key\"}}");
+        Resp r = call("POST", "/v1/messages", messageBody(false, "chain"));
+        assertEquals(401, r.status);
+        assertEquals(1, upstreamCalls.get());
+        JSONObject row = lastLogEntry();
+        assertEquals("failed", row.optString("state"));
+        assertTrue(row.optString("fallbackReason").contains("auth"));
+        assertEquals("auth", row.getJSONArray("attempts").getJSONObject(0).optString("kind"));
+    }
+
+    @Test
+    public void serverErrorFallsBackInUserOrderWithRecordedReason() throws Exception {
+        chain();
+        forced.add("500 {\"error\":{\"message\":\"upstream boom\"}}");
+        Resp r = call("POST", "/v1/messages", messageBody(false, "chain"));
+        assertEquals(200, r.status);
+        assertEquals(2, upstreamCalls.get());
+        JSONObject row = lastLogEntry();
+        assertTrue(row.optBoolean("fallback"));
+        assertEquals(1, row.optInt("errors"));
+        JSONObject first = row.getJSONArray("attempts").getJSONObject(0);
+        assertEquals("server", first.optString("kind"));
+        assertEquals(500, first.optInt("status"));
+        assertEquals("Backup", row.optString("model"));
+    }
+
+    @Test
+    public void partialStreamNeverRestartsOnAnotherModel() throws Exception {
+        chain();
+        forced.add("SSE_PARTIAL");
+        Resp r = call("POST", "/v1/messages", messageBody(true, "chain"), "accept", "text/event-stream");
+        assertEquals(200, r.status);
+        assertTrue(r.body.contains("message_start"));
+        assertTrue(r.body.contains("partial"));
+        assertEquals(1, upstreamCalls.get());
     }
 
     @Test

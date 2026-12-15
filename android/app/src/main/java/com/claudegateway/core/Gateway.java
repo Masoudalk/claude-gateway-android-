@@ -277,6 +277,12 @@ public final class Gateway {
             return;
         }
         String operationId = log.begin(body.optString("model", ""), body.optBoolean("stream", false));
+        {
+            JSONArray toolsArr = body.optJSONArray("tools");
+            boolean hasTools = toolsArr != null && toolsArr.length() > 0;
+            boolean hasImages = body.toString().contains("\"type\":\"image\"");
+            log.kind(operationId, body.optBoolean("stream", false), hasTools, hasImages);
+        }
         try {
             Target tgt;
             try {
@@ -421,6 +427,7 @@ public final class Gateway {
             }
         };
         Sse sse = ex.sse(cors());
+        log.markStreaming(operationId);
         JSONObject out = streamOpenAI(call, sse, reqName, abort, idleMs, back, sgFn, um);
         call.release();
         if (!out.optBoolean("ok", false)) {
@@ -556,6 +563,20 @@ public final class Gateway {
                 if (call.status == 401 || call.status == 403 || call.status == 404) markFail(m, call.status, text);
                 break;
             }
+            if (last != null) {
+                int st = last.optInt("status", 0);
+                String kind = Util.errorKind(st, last.optString("text", ""));
+                log.failAttempt(operationId, st, kind, reasonText(kind, st, last.optString("text", "")));
+                if ("auth".equals(kind)) {
+                    // An auth failure is not a capability problem. Surface it instead of
+                    // silently switching to another model, which would hide it.
+                    UpResult r = new UpResult();
+                    JSONObject e = new JSONObject(last.toString());
+                    e.put("text", providerName(m) + ": " + reasonText(kind, st, last.optString("text", "")));
+                    r.error = e;
+                    return r;
+                }
+            }
         }
         UpResult r = new UpResult();
         r.error = last != null ? last : error(529, "no upstream", null, 0);
@@ -584,6 +605,34 @@ public final class Gateway {
         if (e instanceof java.util.concurrent.TimeoutException) return "timeout";
         if (e instanceof java.net.SocketTimeoutException) return "timeout";
         return e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+    }
+
+    private String providerName(JSONObject m) {
+        try {
+            JSONObject p = cfg.provider(m.optString("provider"));
+            if (p != null && !p.optString("name").isEmpty()) return p.optString("name");
+        } catch (Exception ignored) {
+        }
+        return m.optString("provider", "");
+    }
+
+    /** One short human-readable line explaining why the route moved on. */
+    static String reasonText(String kind, int status, String text) {
+        String t = text == null ? "" : text.trim().replaceAll("\\s+", " ");
+        if (t.length() > 140) t = t.substring(0, 140);
+        String label;
+        if ("timeout".equals(kind)) label = "انتهت المهلة";
+        else if ("connection".equals(kind)) label = "تعذر الاتصال";
+        else if ("auth".equals(kind)) label = "فشل المصادقة";
+        else if ("rate_limit".equals(kind)) label = "تجاوز حد الطلبات";
+        else if ("server".equals(kind)) label = "خطأ من المزود";
+        else if ("context".equals(kind)) label = "السياق أطول من سعة النموذج";
+        else if ("unsupported".equals(kind)) label = "قدرة غير مدعومة";
+        else if ("not_found".equals(kind)) label = "النموذج غير موجود";
+        else if ("budget".equals(kind)) label = "تجاوز الميزانية اليومية";
+        else if ("invalid_request".equals(kind)) label = "طلب غير صالح";
+        else label = "خطأ";
+        return label + (status > 0 ? " (" + status + ")" : "") + (t.isEmpty() ? "" : ": " + t);
     }
 
     private void sendErr(Exchange ex, JSONObject er) throws Exception {

@@ -358,14 +358,21 @@ async function refreshOps(box) {
   active.forEach(function (op) {
     var selected = op.model || "بانتظار اختيار النموذج";
     var attempt = op.totalAttempts ? (op.attempt + "/" + op.totalAttempts) : "—";
-    var chain = (op.attempts || []).map(function (x) { return x.model; }).join(" → ");
+    var chain = (op.attempts || []).map(function (x) {
+      return x.model + (x.error ? " ✗ " + (x.kind ? x.kind + ": " : "") + x.error : "");
+    }).join(" → ");
+    var different = op.model && op.requestedModel && op.model !== op.requestedModel;
+    var stateLabel = op.state === "streaming" ? "بث جارٍ" : op.state === "fallback" ? "انتقال احتياطي" : op.state === "connecting" ? "جارٍ الاتصال" : "في الانتظار";
     box.appendChild(h("div", { class: "det" },
-      h("div", { class: "row" }, badge(op.state === "fallback" ? "انتقال احتياطي" : "قيد التنفيذ", op.state === "fallback" ? "wn" : "ok"),
+      h("div", { class: "row" }, badge(stateLabel, op.state === "fallback" ? "wn" : op.state === "streaming" ? "ok" : ""),
         h("small", { text: fmtMs(op.elapsedMs) })),
       h("div", { class: "mut" }, "النموذج الذي طلبه Claude Code: ", h("code", { text: op.requestedModel || "(غير محدد)" })),
-      h("div", { class: "mut" }, "النموذج المستخدم الآن: ", h("code", { text: selected })),
+      h("div", { class: "mut" }, "النموذج المستخدم الآن: ", h("code", { text: selected }),
+        different ? badge("تم التحويل", "wn") : null),
       chain ? h("div", { class: "mut" }, "تسلسل المحاولات: ", h("code", { text: chain })) : null,
-      h("div", { class: "mut" }, "المزوّد: " + provName(op.provider) + " | محاولة: " + attempt + (op.stream ? " | Streaming" : ""))));
+      op.fallbackReason ? h("div", { class: "er", text: "سبب الانتقال: " + op.fallbackReason }) : null,
+      h("div", { class: "mut" }, "المزوّد: " + provName(op.provider) + " | النوع: " + (op.type || "text")
+        + " | محاولة: " + attempt + " | أخطاء: " + (op.errors || 0) + (op.stream ? " | Streaming" : ""))));
   });
 }
 
@@ -995,15 +1002,23 @@ async function loadLog(box) {
   var log = r.log || [];
   if (!log.length) { box.appendChild(h("div", { class: "mut", text: "لا توجد طلبات بعد." })); return; }
   box.appendChild(h("div", { class: "tblwrap" }, h("table", null,
-    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "المزوّد", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
+    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "المزوّد", "النوع", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
     h("tbody", null, log.map(function (e) {
+      var switched = e.model && e.requestedModel && e.model !== e.requestedModel;
+      var attempts = (e.attempts || []).map(function (x) {
+        return (x.n || "?") + ". " + (x.model || "?") + (x.error ? " ✗ " + (x.kind ? x.kind + ": " : "") + x.error : (x.status ? " (" + x.status + ")" : ""));
+      }).join("\n");
+      var state = e.state || (e.status >= 400 ? "failed" : "completed");
       return h("tr", null,
         h("td", { text: e.t || "" }),
         h("td", { text: e.requestedModel || "—" }),
-        h("td", { text: e.model || "—" }),
+        h("td", null, h("span", { text: e.model || "—" }), switched ? badge("تم التحويل", "wn") : null),
         h("td", { text: provName(e.provider) || e.provider || "—" }),
-        h("td", { text: (e.attempts || []).map(function (x) { return x.model; }).join(" → ") || "—" }),
-        h("td", null, badge(String(e.status), e.status === 200 ? "ok" : "no")),
+        h("td", null, badge(e.type || (e.stream ? "streaming" : "text"),
+          e.type === "tools" ? "ok" : e.type === "images" ? "wn" : "")),
+        h("td", { class: "er", text: attempts || "—" }),
+        h("td", null, badge(state === "completed" ? "مكتمل" : state === "failed" ? "فشل" : state,
+          state === "completed" ? "ok" : state === "failed" ? "no" : "wn")),
         h("td", { text: fmtMs(e.ms) }),
         h("td", { text: (e.inTok || 0) + "/" + (e.outTok || 0) }),
         h("td", { class: "mut", text: (e.note || "").slice(0, 90) }));

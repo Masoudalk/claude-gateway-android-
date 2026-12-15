@@ -387,4 +387,22 @@ public final class Util {
         if (s.isEmpty()) return "";
         return s.startsWith("/") ? s : "/" + s;
     }
+
+    /** Classifies an upstream failure for routing policy and the request log. */
+    public static String errorKind(int status, String text) {
+        String t = text == null ? "" : text.toLowerCase(Locale.ROOT);
+        if (status == 0) return t.contains("timeout") ? "timeout" : "connection";
+        if (status == 401 || status == 403) return "auth";
+        if (status == 402) return "budget";
+        if (status == 404) return "not_found";
+        if (status == 408 || status == 504) return "timeout";
+        if (status == 429) return "rate_limit";
+        if (status == 400 || status == 413 || status == 422) {
+            if (isContextOverflow(text)) return "context";
+            if (t.contains("tool") || t.contains("image") || t.contains("unsupported")) return "unsupported";
+            return "invalid_request";
+        }
+        if (status >= 500) return "server";
+        return "error";
+    }
 }

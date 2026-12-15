@@ -92,12 +92,30 @@ public final class LogBook {
             o.put("attempt", 0);
             o.put("totalAttempts", 0);
             o.put("stream", stream);
+            o.put("type", stream ? "streaming" : "text");
+            o.put("hasTools", false);
+            o.put("hasImages", false);
+            o.put("errors", 0);
+            o.put("fallback", false);
+            o.put("fallbackReason", "");
             o.put("startedAt", System.currentTimeMillis());
             o.put("state", "queued");
             o.put("attempts", new JSONArray());
             active.put(id, o);
         } catch (Exception ignored) {}
         return id;
+    }
+
+    /** Records what kind of request this is, derived from the actual Anthropic body. */
+    public synchronized void kind(String id, boolean stream, boolean tools, boolean images) {
+        JSONObject o = active.get(id);
+        if (o == null) return;
+        try {
+            String type = tools ? "tools" : images ? "images" : stream ? "streaming" : "text";
+            o.put("type", type);
+            o.put("hasTools", tools);
+            o.put("hasImages", images);
+        } catch (Exception ignored) {}
     }
 
     public synchronized void attempt(String id, JSONObject model, int attempt, int total) {
@@ -118,7 +136,39 @@ public final class LogBook {
             step.put("model", Util.redact(name));
             step.put("provider", Util.redact(model.optString("provider", "")));
             step.put("at", System.currentTimeMillis());
+            step.put("tries", 0);
             history.put(step);
+            o.put("updatedAt", System.currentTimeMillis());
+        } catch (Exception ignored) {}
+    }
+
+    /** Marks the current attempt as failed with a status, a classified kind and a short reason. */
+    public synchronized void failAttempt(String id, int status, String kind, String reason) {
+        JSONObject o = active.get(id);
+        if (o == null) return;
+        try {
+            JSONArray history = o.optJSONArray("attempts");
+            JSONObject step = history == null || history.length() == 0 ? null : history.optJSONObject(history.length() - 1);
+            String clean = Util.redact(reason == null ? "" : reason);
+            if (clean.length() > 160) clean = clean.substring(0, 160);
+            if (step != null) {
+                step.put("tries", step.optInt("tries", 0) + 1);
+                step.put("status", status);
+                step.put("kind", kind == null ? "" : kind);
+                step.put("error", clean);
+            }
+            o.put("errors", o.optInt("errors", 0) + 1);
+            o.put("fallback", true);
+            o.put("fallbackReason", (kind == null || kind.isEmpty() ? "" : kind + ": ") + clean);
+            o.put("updatedAt", System.currentTimeMillis());
+        } catch (Exception ignored) {}
+    }
+
+    public synchronized void markStreaming(String id) {
+        JSONObject o = active.get(id);
+        if (o == null) return;
+        try {
+            o.put("state", "streaming");
             o.put("updatedAt", System.currentTimeMillis());
         } catch (Exception ignored) {}
     }
@@ -157,6 +207,13 @@ public final class LogBook {
             o.put("totalAttempts", op == null ? 0 : op.optInt("totalAttempts", 0));
             o.put("attempts", op == null ? new JSONArray() : new JSONArray(op.optJSONArray("attempts") == null ? "[]" : op.optJSONArray("attempts").toString()));
             o.put("stream", op != null && op.optBoolean("stream"));
+            o.put("type", op == null ? "text" : op.optString("type", "text"));
+            o.put("hasTools", op != null && op.optBoolean("hasTools"));
+            o.put("hasImages", op != null && op.optBoolean("hasImages"));
+            o.put("errors", op == null ? 0 : op.optInt("errors", 0));
+            o.put("fallback", op != null && op.optBoolean("fallback"));
+            o.put("fallbackReason", op == null ? "" : op.optString("fallbackReason", ""));
+            o.put("state", status >= 400 ? "failed" : "completed");
             o.put("status", status);
             o.put("ms", ms);
             String clean = Util.redact(note == null ? "" : note);
