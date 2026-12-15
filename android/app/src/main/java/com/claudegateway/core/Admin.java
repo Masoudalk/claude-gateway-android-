@@ -113,6 +113,10 @@ public final class Admin {
                 ex.sendJson(200, ccInfo());
                 return;
             }
+            if ("/api/ui-state".equals(p)) {
+                ex.sendJson(200, cfg.uiState());
+                return;
+            }
             sendApiError(ex, 404, "not found");
             return;
         }
@@ -294,6 +298,11 @@ public final class Admin {
             r.put("model", m);
             r.put("source", "live");
             ex.sendJson(200, r);
+            return;
+        }
+        if ("/api/ui-state".equals(p)) {
+            cfg.setUiState(b);
+            ex.sendJson(200, ok());
             return;
         }
         if ("/api/test/queue".equals(p)) {

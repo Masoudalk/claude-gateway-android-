@@ -911,6 +911,23 @@ public class IntegrationTest {
     }
 
     @Test
+    public void uiStateEndpointRoundTripsAndStaysOutOfPublicState() throws Exception {
+        Resp get0 = call("GET", "/api/ui-state", null, "x-admin-token", cfg.adminToken());
+        assertEquals(200, get0.status);
+        Resp post = call("POST", "/api/ui-state", new JSONObject()
+                .put("q", "abc").put("selected", new JSONObject().put("u1", true)).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, post.status);
+        Resp get1 = call("GET", "/api/ui-state", null, "x-admin-token", cfg.adminToken());
+        JSONObject st = new JSONObject(get1.body);
+        assertEquals("abc", st.optString("q"));
+        assertTrue(st.getJSONObject("selected").optBoolean("u1"));
+        // UI state is runtime data: it must not leak into the public state.
+        Resp state = call("GET", "/api/state", null, "x-admin-token", cfg.adminToken());
+        assertFalse(state.body.contains("\"uiState\""));
+    }
+
+    @Test
     public void testQueueEndpointRunsRealRequestsAgainstUpstream() throws Exception {
         addEnabledModel("mock-2");
         Resp start = call("POST", "/api/test/queue", new JSONObject()

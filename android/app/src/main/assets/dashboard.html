@@ -19,6 +19,13 @@ small,.mut{color:var(--mut);font-size:12px}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{white-space:nowrap;background:#262626;color:#ccc;border:0;border-radius:16px;padding:6px 10px;font-size:12px}
 .tabs button.on{background:var(--acc);color:#fff}
+.bnav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:100%;max-width:900px;background:#1a1a1a;border-top:1px solid var(--line);display:flex;z-index:30;padding-bottom:env(safe-area-inset-bottom)}
+.bnav button{flex:1;background:none;color:#9a9a9a;border-radius:0;margin:0;padding:7px 2px 9px;font-size:10px;display:flex;flex-direction:column;align-items:center;gap:3px;min-height:54px}
+.bnav button.on{color:var(--acc2);background:#242424}
+.bnav .ic{font-size:17px;line-height:1}
+.sheet{position:fixed;inset:0;background:#000a;z-index:40;display:flex;align-items:flex-end;justify-content:center}
+.sheet .inner{background:var(--card);width:100%;max-width:900px;border-radius:16px 16px 0 0;padding:12px;display:flex;flex-wrap:wrap;gap:6px}
+.sheet .inner button{flex:1 1 40%;min-width:130px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
 .card.tight{padding:8px 10px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:4px 0}
@@ -46,7 +53,7 @@ pre{white-space:pre-wrap;word-break:break-all;padding:10px;max-height:320px;over
 .b.wn{background:var(--warnbg);color:var(--warn)}
 .er{font-size:11px;color:#d89;direction:ltr;text-align:left;word-break:break-all;margin-top:2px}
 .det{background:var(--card2);border-radius:8px;padding:8px;margin:6px 0;border:1px solid var(--line2)}
-.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--acc);color:#fff;padding:9px 18px;border-radius:20px;display:none;z-index:99;max-width:90%;text-align:center;box-shadow:0 4px 18px #0008}
+.toast{position:fixed;bottom:70px;left:50%;transform:translateX(-50%);background:var(--acc);color:#fff;padding:9px 18px;border-radius:20px;display:none;z-index:99;max-width:90%;text-align:center;box-shadow:0 4px 18px #0008}
 .tblwrap{overflow-x:auto;border:1px solid var(--line2);border-radius:8px}
 table{border-collapse:collapse;width:100%;font-size:12px;min-width:520px}
 th,td{padding:7px 8px;border-bottom:1px solid var(--line2);text-align:right;white-space:nowrap}
@@ -68,8 +75,8 @@ tr:last-child td{border-bottom:0}
 </head>
 <body>
 <h1>🚪 Claude Gateway <small id="ver"></small></h1>
-<div class="tabs" id="tabs"></div>
 <div id="main"></div>
+<div class="bnav" id="bnav"></div>
 <div id="toast" class="toast"></div>
 <script>
 "use strict";
@@ -222,22 +229,73 @@ async function load() {
     return;
   }
   S = r;
-  $("ver").textContent = "v" + S.version;
+  $("ver").textContent = "v" + S.version + (S.persistencePending ? " ⚠️" : "");
+  await loadUiState();
   draw();
 }
+/* ---- Persistent UI state (filters, sort, selection): server-side, survives restarts ---- */
+var UI_LOADED = false, UI_SAVE_TIMER = null;
+async function loadUiState() {
+  if (UI_LOADED) return;
+  UI_LOADED = true;
+  var r = await get("/api/ui-state");
+  if (!r || r.error) return;
+  ["q", "prov", "kind", "capability", "enabled", "sort"].forEach(function (k) {
+    if (typeof r[k] === "string" && r[k] !== "") VIS[k] = r[k];
+  });
+  ["working", "hideFailed", "showHidden", "fav"].forEach(function (k) {
+    if (typeof r[k] === "boolean") VIS[k] = r[k];
+  });
+  if (typeof r.limit === "number" && r.limit >= 10) VIS.limit = r.limit;
+  if (r.selected && typeof r.selected === "object") VIS.selected = r.selected;
+}
+function saveUiState() {
+  if (UI_SAVE_TIMER) clearTimeout(UI_SAVE_TIMER);
+  UI_SAVE_TIMER = setTimeout(function () {
+    UI_SAVE_TIMER = null;
+    post("/api/ui-state", {
+      q: VIS.q, prov: VIS.prov, kind: VIS.kind, capability: VIS.capability,
+      enabled: VIS.enabled, fav: VIS.fav, sort: VIS.sort, limit: VIS.limit,
+      working: VIS.working, hideFailed: VIS.hideFailed, showHidden: VIS.showHidden,
+      selected: VIS.selected
+    });
+  }, 800);
+}
+var PRIMARY_TABS = ["conn", "prov", "models", "test", "cc"];
 function draw() {
   if (!S) return;
   if (OPS_TIMER) { clearInterval(OPS_TIMER); OPS_TIMER = null; }
-  var t = $("tabs");
-  t.textContent = "";
-  TABS.forEach(function (x) {
-    t.appendChild(h("button", { type: "button", class: x[0] === TAB ? "on" : "", onclick: function () { TAB = x[0]; EDM = null; EDC = null; EDITP = null; draw(); } }, x[1]));
-  });
+  renderBnav();
   var m = $("main");
   m.textContent = "";
   ({ conn: tConn, prov: tProv, models: tModels, combo: tCombo, cc: tCC, prompt: tPrompt, test: tTest, log: tLog, backup: tBackup, set: tSet, diag: tDiag })[TAB](m);
   window.scrollTo(0, 0);
 }
+function goTab(id) { TAB = id; EDM = null; EDC = null; EDITP = null; closeSheet(); draw(); }
+function renderBnav() {
+  var bar = $("bnav");
+  if (!bar) return;
+  bar.textContent = "";
+  TABS.forEach(function (x) {
+    if (PRIMARY_TABS.indexOf(x[0]) < 0) return;
+    var sp = x[1].indexOf(" ");
+    bar.appendChild(h("button", { type: "button", class: x[0] === TAB ? "on" : "", onclick: function () { goTab(x[0]); } },
+      h("span", { class: "ic", text: x[1].slice(0, sp) }), h("span", { text: x[1].slice(sp + 1) })));
+  });
+  bar.appendChild(h("button", { type: "button", class: PRIMARY_TABS.indexOf(TAB) < 0 ? "on" : "", onclick: openSheet },
+    h("span", { class: "ic", text: "⋯" }), h("span", { text: "المزيد" })));
+}
+function openSheet() {
+  closeSheet();
+  var inner = h("div", { class: "inner" });
+  TABS.forEach(function (x) {
+    if (PRIMARY_TABS.indexOf(x[0]) >= 0) return;
+    inner.appendChild(h("button", { type: "button", class: x[0] === TAB ? "" : "g", onclick: function () { goTab(x[0]); } }, x[1]));
+  });
+  var sheet = h("div", { class: "sheet", id: "sheet", onclick: function (ev) { if (ev.target === sheet) closeSheet(); } }, inner);
+  document.body.appendChild(sheet);
+}
+function closeSheet() { var s = $("sheet"); if (s && s.parentNode) s.parentNode.removeChild(s); }
 
 /* ---------------- 1) الربط ---------------- */
 function tConn(m) {
@@ -757,6 +815,7 @@ function renderModelList() {
     } });
     var pick = h("input", { type: "checkbox", checked: !!VIS.selected[m.uid], onchange: function () {
       if (this.checked) VIS.selected[m.uid] = true; else delete VIS.selected[m.uid];
+      saveUiState();
     } });
     var hidden = h("input", { type: "checkbox", checked: !!m.hidden, onchange: function () {
       updateModel(m.uid, { hidden: this.checked });
@@ -804,6 +863,7 @@ function renderModelList() {
         }) : null)
     ));
   });
+  saveUiState();
 }
 async function updateModel(uid, patch) {
   var r = await post("/api/model/update", { uid: uid, patch: patch });

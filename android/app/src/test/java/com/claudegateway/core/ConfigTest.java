@@ -253,6 +253,19 @@ public class ConfigTest {
     }
 
     @Test
+    public void uiStatePersistsAcrossReload() throws Exception {
+        Config c = open();
+        c.setUiState(new JSONObject().put("q", "kimi").put("sort", "latency")
+                .put("selected", new JSONObject().put("x::y", true)));
+        Config reloaded = new Config(new File(tmp.getRoot(), "config.json"), new FakeVault());
+        reloaded.load();
+        JSONObject st = reloaded.uiState();
+        assertEquals("kimi", st.optString("q"));
+        assertEquals("latency", st.optString("sort"));
+        assertTrue(st.getJSONObject("selected").optBoolean("x::y"));
+    }
+
+    @Test
     public void providerSyncMetadataPersistsAcrossReload() throws Exception {
         Config c = open();
         JSONObject p = provider(c, "sk-sync-123456");

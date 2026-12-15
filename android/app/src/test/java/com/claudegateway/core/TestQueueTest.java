@@ -78,7 +78,11 @@ public class TestQueueTest {
     }
 
     private TestQueue newQueue() {
-        return new TestQueue(cfg, new TestQueue.Runner() {
+        return newQueueFor(cfg);
+    }
+
+    private TestQueue newQueueFor(Config c) {
+        return new TestQueue(c, new TestQueue.Runner() {
             @Override
             public JSONObject run(JSONObject model, String kind) throws Exception {
                 String uid = model == null ? "" : model.optString("uid");
@@ -266,9 +270,11 @@ public class TestQueueTest {
         st.put("source", "live");
         cfg.setTestState(st);
 
-        // A fresh gateway instance (fresh queue) must continue the incomplete run.
-        // Poll only the restarted queue: polling the abandoned one would heal-start a second worker.
-        TestQueue restarted = newQueue();
+        // The app really died: reload the config from disk like a fresh start would,
+        // and a brand-new queue must continue the incomplete run from where it stopped.
+        Config reloaded = new Config(new File(tmp.getRoot(), "config.json"), new FakeVault());
+        reloaded.load();
+        TestQueue restarted = newQueueFor(reloaded);
         restarted.resumeIfInterrupted();
         JSONObject fin = waitFor(restarted, "done", 10000);
         assertEquals(2, fin.optInt("done"));

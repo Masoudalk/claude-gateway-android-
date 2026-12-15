@@ -348,6 +348,9 @@ public final class Config {
             }
         }
         if (j.has("adminToken")) root.put("adminToken", j.optString("adminToken"));
+        // Runtime state that must survive restarts: an interrupted test run and the user's UI view.
+        if (j.optJSONObject("testState") != null) root.put("testState", j.getJSONObject("testState"));
+        if (j.optJSONObject("uiState") != null) root.put("uiState", j.getJSONObject("uiState"));
         return changed;
     }
 
@@ -571,6 +574,26 @@ public final class Config {
     public void setTestState(JSONObject st) throws JSONException {
         synchronized (lock) {
             root.put("testState", st == null ? new JSONObject() : new JSONObject(st.toString()));
+            dirty = true;
+            saveLocked();
+        }
+    }
+
+    /**
+     * UI state (model filters, sort, selection): persisted with the config so navigation,
+     * reloads, force-stop and device restarts never lose the user's view (spec section 10).
+     * Runtime state, never exported.
+     */
+    public JSONObject uiState() throws JSONException {
+        synchronized (lock) {
+            JSONObject st = root.optJSONObject("uiState");
+            return st == null ? new JSONObject() : new JSONObject(st.toString());
+        }
+    }
+
+    public void setUiState(JSONObject st) throws JSONException {
+        synchronized (lock) {
+            root.put("uiState", st == null ? new JSONObject() : new JSONObject(st.toString()));
             dirty = true;
             saveLocked();
         }
