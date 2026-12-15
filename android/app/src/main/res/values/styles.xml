@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ClaudeGateway" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#141414</item>
+        <item name="android:colorAccent">#C8643F</item>
+        <item name="android:statusBarColor">#141414</item>
+        <item name="android:navigationBarColor">#141414</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

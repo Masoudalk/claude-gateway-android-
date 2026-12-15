@@ -1,35 +1,37 @@
-# Claude Gateway Android — 3.1.0
+# Claude Gateway Android
 
-Private personal-use repository for the native Android gateway.
+Native Android gateway that exposes an Anthropic-compatible API on `127.0.0.1` and routes it to
+OpenAI-compatible or Anthropic-compatible providers. Source lives in `android/`.
 
-## Add the Android source
+## Layout
 
-Upload this archive to the repository root with the exact filename:
+- `android/` — the complete Gradle project (Java 17, no runtime dependencies beyond the Android framework).
+- `claude-gateway-android-3.1.0-github-ready.zip` and `.patches/` — the original upload-and-patch
+  mechanism kept for history. It is no longer used by CI.
 
-`claude-gateway-android-3.1.0-github-ready.zip`
-
-Use **Add file → Upload files**, then commit the upload to `main`.
-
-The archive contains the complete Gradle project. The root GitHub Actions workflow extracts it in the runner, executes the tests and lint, then builds the debug APK.
-
-## Get the APK
-
-1. Open **Actions → Android CI**.
-2. Open the latest successful run triggered by the source ZIP upload.
-3. Download the `claude-gateway-debug` artifact.
-4. Extract the downloaded artifact ZIP to get `app-debug.apk`.
-
-## Local build
-
-After extracting the source archive:
+## Build and test
 
 ```bash
-bash ./gradlew testDebugUnitTest lint assembleDebug
+cd android
+./gradlew testDebugUnitTest     # 62 JVM tests
+./gradlew lint                 # 0 errors
+./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleRelease      # R8, unsigned unless a keystore is supplied
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
+The GitHub Actions workflow (`.github/workflows/android.yml`) runs all of the above, uploads both
+APKs, prints SHA-256 checksums and keeps the test reports. A `v*` tag additionally publishes a
+release when `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` secrets exist.
 
-Do not commit real API keys, keystores, or personal local configuration files.
+## Use with Claude Code
 
+```
+ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+ANTHROPIC_API_KEY=any-text   # or the Access Key configured in Settings
+```
 
-CI workflow trigger verified after Android SDK setup correction.
+Endpoints: `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /` (dashboard).
+
+Do not commit real API keys, keystores or personal configuration.
+
+See `android/docs/REPORT.md` for the current status and known limitations.
