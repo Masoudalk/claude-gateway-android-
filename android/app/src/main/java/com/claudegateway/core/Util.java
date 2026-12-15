@@ -28,6 +28,16 @@ public final class Util {
         return s;
     }
 
+    /** Extracts "HTTP 401: ..." style statuses from exception messages; 0 when absent. */
+    public static int httpStatusFromMessage(String msg) {
+        if (msg == null) return 0;
+        Matcher m = Pattern.compile("HTTP (\\d{3})(?!\\d)").matcher(msg);
+        if (m.find()) {
+            try { return Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
+        }
+        return 0;
+    }
+
     public static String rid(String prefix) {
         return prefix + Long.toString(System.nanoTime(), 36) + Integer.toString((int) (Math.random() * 1_000_000), 36);
     }

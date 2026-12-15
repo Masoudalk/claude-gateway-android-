@@ -80,6 +80,7 @@ public final class Config {
         map.put("opus", "");
         s.put("map", map);
         s.put("ccAliases", true);
+        s.put("syncIntervalMin", 0);
         s.put("fallbackModel", "");
         s.put("maxTokensCap", 16384);
         s.put("temperature", "");
@@ -387,6 +388,7 @@ public final class Config {
         if (!settings.has("port")) settings.put("port", 4000);
         if (!settings.has("wakeLock")) settings.put("wakeLock", false);
         if (!settings.has("ccAliases")) settings.put("ccAliases", true);
+        if (!settings.has("syncIntervalMin")) settings.put("syncIntervalMin", 0);
         settings.remove("stripTools");
 
         JSONArray providers = root.optJSONArray("providers");
@@ -724,23 +726,29 @@ public final class Config {
             String uid = provider + "::" + id;
             JSONObject m = models.optJSONObject(uid);
             boolean added = false;
+            boolean changed = false;
             if (m == null) {
                 m = newModel(provider, id, meta);
+                String displayName = meta == null ? "" : meta.optString("displayName", "").trim();
+                if (!displayName.isEmpty() && m.optString("alias", "").isEmpty()) m.put("alias", displayName);
                 models.put(uid, m);
                 added = true;
             } else {
-                if (meta.optLong("ctx", 0) > 0 && m.optLong("ctx", 0) == 0) m.put("ctx", meta.optLong("ctx"));
-                if (meta.optJSONObject("price") != null && !isPaid(m)) m.put("price", meta.getJSONObject("price"));
+                // A catalog refresh may only fill gaps: user-owned settings are never replaced.
+                long newCtx = meta.optLong("ctx", 0);
+                if (newCtx > 0 && m.optLong("ctx", 0) == 0) { m.put("ctx", newCtx); changed = true; }
+                if (meta.optJSONObject("price") != null && !isPaid(m)) { m.put("price", meta.getJSONObject("price")); changed = true; }
                 JSONObject caps = m.optJSONObject("caps");
                 if (caps == null) { caps = new JSONObject(); m.put("caps", caps); }
                 if (meta.optBoolean("vl", false)) {
-                    m.put("vl", true);
-                    if ("unknown".equals(caps.optString("image"))) caps.put("image", "yes");
+                    if (!m.optBoolean("vl", false)) { m.put("vl", true); changed = true; }
+                    if ("unknown".equals(caps.optString("image"))) { caps.put("image", "yes"); changed = true; }
                 }
-                if (meta.optBoolean("audio", false) && "unknown".equals(caps.optString("audio"))) caps.put("audio", "yes");
-                if (meta.optBoolean("video", false) && "unknown".equals(caps.optString("video"))) caps.put("video", "yes");
+                if (meta.optBoolean("audio", false) && "unknown".equals(caps.optString("audio"))) { caps.put("audio", "yes"); changed = true; }
+                if (meta.optBoolean("video", false) && "unknown".equals(caps.optString("video"))) { caps.put("video", "yes"); changed = true; }
             }
             m.put("_added", added);
+            m.put("_changed", changed);
             dirty = true;
             return m;
         }
@@ -1067,6 +1075,30 @@ public final class Config {
         }
     }
 
+    /** Stores the outcome of the last catalog sync (time, counts, connection state, error). */
+    public void setProviderSync(String id, JSONObject result) throws JSONException {
+        synchronized (lock) {
+            JSONObject p = providerLocked(id);
+            if (p == null) return;
+            p.put("lastSync", result == null ? new JSONObject() : new JSONObject(result.toString()));
+            dirty = true;
+        }
+    }
+
+    /** Number of catalog models currently stored for one provider. */
+    public int discoveredCount(String providerId) throws JSONException {
+        synchronized (lock) {
+            int n = 0;
+            JSONObject models = root.getJSONObject("models");
+            Iterator<String> it = models.keys();
+            while (it.hasNext()) {
+                JSONObject m = models.optJSONObject(it.next());
+                if (m != null && providerId.equals(m.optString("provider"))) n++;
+            }
+            return n;
+        }
+    }
+
     private JSONObject providerLocked(String id) {
         JSONArray arr = root.optJSONArray("providers");
         if (arr == null) return null;
@@ -1188,6 +1220,7 @@ public final class Config {
             if (n.has("streamIdleSec")) s.put("streamIdleSec", Util.numInt(n.opt("streamIdleSec"), 20, 900, 120));
             if (n.has("retries")) s.put("retries", Util.numInt(n.opt("retries"), 0, 5, 1));
             if (n.has("dailyBudgetUsd")) s.put("dailyBudgetUsd", Util.num(n.opt("dailyBudgetUsd"), 0, 100000, 0));
+            if (n.has("syncIntervalMin")) s.put("syncIntervalMin", Util.numInt(n.opt("syncIntervalMin"), 0, 10080, 0));
             for (String k : new String[]{"emulateTools", "stripImages", "stripThink", "corsOpen", "wakeLock", "ccAliases"}) {
                 if (n.has(k)) s.put(k, n.optBoolean(k));
             }

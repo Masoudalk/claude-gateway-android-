@@ -105,6 +105,8 @@ public final class Gateway {
     private final LogBook log;
     private final Upstream up;
     private final ScheduledExecutorService scheduler;
+    private final java.util.concurrent.ExecutorService syncPool;
+    private final ScheduledExecutorService syncScheduler;
 
     public Gateway(Config cfg, LogBook log) {
         this.cfg = cfg;
@@ -118,10 +120,34 @@ public final class Gateway {
                 return t;
             }
         });
+        this.syncPool = Executors.newCachedThreadPool(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "gateway-sync");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        this.syncScheduler = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "gateway-sync-tick");
+                t.setDaemon(true);
+                return t;
+            }
+        });
+        this.syncScheduler.scheduleWithFixedDelay(new Runnable() {
+            @Override
+            public void run() {
+                periodicSync();
+            }
+        }, 5, 5, TimeUnit.MINUTES);
     }
 
     public void close() {
         scheduler.shutdownNow();
+        syncScheduler.shutdownNow();
+        syncPool.shutdownNow();
     }
 
     // ------------------------------------------------------------ target selection
@@ -261,68 +287,237 @@ public final class Gateway {
 
     // ------------------------------------------------------------ models discovery
 
+    /** One catalog fetch; used by the manual refresh endpoint and by tests. */
     public JSONObject fetchModels(JSONObject p) throws Exception {
-        String url = Upstream.modelsUrl(p);
+        return fetchCatalog(p);
+    }
+
+    private static final int MAX_PAGES = 100;
+
+    /**
+     * Fetches the provider catalog, following pagination when the provider offers it:
+     * Anthropic-style {@code has_more}/{@code last_id} cursors ({@code after_id} param),
+     * {@code next_page}/{@code nextPage} page numbers, or — as a last resort — the last
+     * item id as cursor. Stops when has_more disappears, a page is empty, or the cursor
+     * stops advancing; it never spins and never deletes existing models.
+     */
+    private JSONObject fetchCatalog(JSONObject p) throws Exception {
+        long t0 = System.currentTimeMillis();
+        String base = Upstream.modelsUrl(p);
         JSONObject h = Upstream.headers(cfg, p);
         h.put("accept", "application/json");
-        Object resp = up.getAny(url, h, 30000, p);
-        JSONArray arr = new JSONArray();
-        if (resp instanceof JSONArray) arr = (JSONArray) resp;
-        else if (resp instanceof JSONObject) {
-            JSONObject j = (JSONObject) resp;
-            if (j.optJSONArray("data") != null) arr = j.getJSONArray("data");
-            else if (j.optJSONArray("models") != null) arr = j.getJSONArray("models");
-        }
-        int added = 0, total = 0;
-        for (int i = 0; i < arr.length(); i++) {
-            Object xo = arr.opt(i);
-            JSONObject x;
-            if (xo instanceof String) {
-                x = new JSONObject();
-                x.put("id", xo);
-            } else if (xo instanceof JSONObject) x = (JSONObject) xo;
-            else continue;
-            String id = x.optString("id", "");
-            if (id.isEmpty()) id = x.optString("name", "");
-            if (id.isEmpty()) id = x.optString("model", "");
-            if (id.isEmpty()) continue;
-            total++;
-            JSONObject meta = new JSONObject();
-            long ctx = x.optLong("context_length", 0);
-            if (ctx == 0) ctx = x.optLong("context_window", 0);
-            if (ctx == 0) ctx = x.optLong("max_model_len", 0);
-            JSONObject top = x.optJSONObject("top_provider");
-            if (top != null && ctx == 0) ctx = top.optLong("context_length", 0);
-            if (ctx > 0) meta.put("ctx", ctx);
-            JSONObject pricing = x.optJSONObject("pricing");
-            if (pricing != null && pricing.has("prompt")) {
-                double pi = pricing.optDouble("prompt", 0) * 1e6;
-                double po = pricing.optDouble("completion", 0) * 1e6;
-                if (isFinite(pi) && isFinite(po)) {
-                    JSONObject pr = new JSONObject();
-                    pr.put("in", Math.round(pi * 10000d) / 10000d);
-                    pr.put("out", Math.round(po * 10000d) / 10000d);
-                    meta.put("price", pr);
+        int added = 0, updated = 0, total = 0, pages = 0;
+        String afterId = "";
+        int page = 0;
+        java.util.Set<String> seenCursors = new java.util.HashSet<>();
+        while (pages < MAX_PAGES) {
+            String url = base;
+            if (!afterId.isEmpty()) url += (url.indexOf('?') >= 0 ? "&" : "?") + "after_id=" + urlEncode(afterId);
+            else if (page > 1) url += (url.indexOf('?') >= 0 ? "&" : "?") + "page=" + page;
+            Object resp = up.getAny(url, h, 30000, p);
+            pages++;
+            JSONArray arr = new JSONArray();
+            boolean hasMore = false;
+            String lastId = "";
+            int nextPage = 0;
+            if (resp instanceof JSONArray) arr = (JSONArray) resp;
+            else if (resp instanceof JSONObject) {
+                JSONObject j = (JSONObject) resp;
+                if (j.optJSONArray("data") != null) arr = j.getJSONArray("data");
+                else if (j.optJSONArray("models") != null) arr = j.getJSONArray("models");
+                hasMore = j.optBoolean("has_more", false);
+                lastId = j.optString("last_id", "");
+                nextPage = j.optInt("next_page", 0);
+                if (nextPage == 0) nextPage = j.optInt("nextPage", 0);
+            }
+            String lastItemId = "";
+            for (int i = 0; i < arr.length(); i++) {
+                Object xo = arr.opt(i);
+                JSONObject x;
+                if (xo instanceof String) {
+                    x = new JSONObject();
+                    x.put("id", xo);
+                } else if (xo instanceof JSONObject) x = (JSONObject) xo;
+                else continue;
+                String id = x.optString("id", "");
+                if (id.isEmpty()) id = x.optString("name", "");
+                if (id.isEmpty()) id = x.optString("model", "");
+                if (id.isEmpty()) continue;
+                total++;
+                lastItemId = id;
+                JSONObject meta = new JSONObject();
+                long ctx = x.optLong("context_length", 0);
+                if (ctx == 0) ctx = x.optLong("context_window", 0);
+                if (ctx == 0) ctx = x.optLong("max_model_len", 0);
+                JSONObject top = x.optJSONObject("top_provider");
+                if (top != null && ctx == 0) ctx = top.optLong("context_length", 0);
+                if (ctx > 0) meta.put("ctx", ctx);
+                JSONObject pricing = x.optJSONObject("pricing");
+                if (pricing != null && pricing.has("prompt")) {
+                    double pi = pricing.optDouble("prompt", 0) * 1e6;
+                    double po = pricing.optDouble("completion", 0) * 1e6;
+                    if (isFinite(pi) && isFinite(po)) {
+                        JSONObject pr = new JSONObject();
+                        pr.put("in", Math.round(pi * 10000d) / 10000d);
+                        pr.put("out", Math.round(po * 10000d) / 10000d);
+                        meta.put("price", pr);
+                    }
                 }
+                JSONObject arch = x.optJSONObject("architecture");
+                JSONArray im = arch == null ? null : arch.optJSONArray("input_modalities");
+                if (im != null) for (int k = 0; k < im.length(); k++) {
+                    String modality = im.optString(k).toLowerCase(Locale.ROOT);
+                    if ("image".equals(modality)) meta.put("vl", true);
+                    else if ("audio".equals(modality)) meta.put("audio", true);
+                    else if ("video".equals(modality)) meta.put("video", true);
+                }
+                String dn = x.optString("display_name", "");
+                if (dn.isEmpty()) dn = x.optString("displayName", "");
+                if (!dn.isEmpty()) meta.put("displayName", dn);
+                JSONObject m = cfg.addDiscoveredModel(p.optString("id"), id, meta);
+                if (m.optBoolean("_added", false)) added++;
+                if (m.optBoolean("_changed", false)) updated++;
+                m.remove("_added");
+                m.remove("_changed");
             }
-            JSONObject arch = x.optJSONObject("architecture");
-            JSONArray im = arch == null ? null : arch.optJSONArray("input_modalities");
-            if (im != null) for (int k = 0; k < im.length(); k++) {
-                String modality = im.optString(k).toLowerCase(Locale.ROOT);
-                if ("image".equals(modality)) meta.put("vl", true);
-                else if ("audio".equals(modality)) meta.put("audio", true);
-                else if ("video".equals(modality)) meta.put("video", true);
-            }
-            JSONObject m = cfg.addDiscoveredModel(p.optString("id"), id, meta);
-            if (m.optBoolean("_added", false)) added++;
-            m.remove("_added");
+            if (!hasMore || arr.length() == 0) break;
+            String nextCursor;
+            if (!lastId.isEmpty()) nextCursor = "id:" + lastId;
+            else if (nextPage > 0) nextCursor = "page:" + nextPage;
+            else if (!lastItemId.isEmpty()) nextCursor = "id:" + lastItemId;
+            else nextCursor = "";
+            if (nextCursor.isEmpty() || !seenCursors.add(nextCursor)) break;
+            if (nextPage > 0 && lastId.isEmpty()) { page = nextPage; afterId = ""; }
+            else { afterId = lastId.isEmpty() ? lastItemId : lastId; page = 0; }
         }
         cfg.markDirty();
         JSONObject out = new JSONObject();
         out.put("added", added);
+        out.put("updated", updated);
         out.put("total", total);
+        out.put("pages", pages);
+        out.put("ms", System.currentTimeMillis() - t0);
         return out;
     }
+
+    private static String urlEncode(String s) {
+        try { return java.net.URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    // ------------------------------------------------------------ catalog sync
+
+    /**
+     * Real connection/auth test plus catalog fetch for one provider. Records {@code lastTest}
+     * and {@code lastSync} on the provider and returns the outcome instead of throwing, so a
+     * failed sync keeps the previous catalog and surfaces the reason.
+     */
+    public JSONObject syncProvider(JSONObject p) {
+        long t0 = System.currentTimeMillis();
+        String id = p == null ? "" : p.optString("id", "");
+        JSONObject result = new JSONObject();
+        try {
+            result.put("at", t0);
+            try {
+                JSONObject r = fetchCatalog(p);
+                result.put("ok", true);
+                result.put("added", r.optInt("added"));
+                result.put("updated", r.optInt("updated"));
+                result.put("total", r.optInt("total"));
+                result.put("pages", r.optInt("pages"));
+                result.put("discovered", cfg.discoveredCount(id));
+                result.put("ms", System.currentTimeMillis() - t0);
+                recordTest(id, true, 200, "اتصال ناجح (" + r.optInt("total", 0) + " نموذج)", System.currentTimeMillis() - t0);
+            } catch (Exception e) {
+                int st = e instanceof HttpError ? ((HttpError) e).status : Util.httpStatusFromMessage(e.getMessage());
+                String msg = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                if (msg.length() > 220) msg = msg.substring(0, 220);
+                result.put("ok", false);
+                result.put("status", st);
+                result.put("kind", Util.errorKind(st, msg));
+                result.put("error", msg);
+                result.put("ms", System.currentTimeMillis() - t0);
+                recordTest(id, false, st, msg, System.currentTimeMillis() - t0);
+            }
+            cfg.setProviderSync(id, result);
+            cfg.markDirty();
+        } catch (Exception ignored) {
+            // Sync metadata is best-effort; it must never break the caller.
+        }
+        return result;
+    }
+
+    private void recordTest(String id, boolean ok, int status, String message, long ms) {
+        try {
+            JSONObject t = new JSONObject();
+            t.put("at", System.currentTimeMillis());
+            t.put("ok", ok);
+            t.put("kind", ok ? "connectivity" : Util.errorKind(status, message));
+            t.put("status", status);
+            t.put("message", message);
+            t.put("ms", ms);
+            cfg.setProviderTest(id, t);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Save-time auto-sync: a real connection test plus catalog fetch in the background,
+     * debounced per provider so rapid edits do not hammer the provider.
+     */
+    public void autoSyncProvider(JSONObject p) {
+        try {
+            if (p == null || !p.optBoolean("enabled", true)) return;
+            if (p.optString("baseUrl", "").isEmpty()) return;
+            String auth = p.optString("auth", "bearer");
+            if (!"none".equals(auth) && cfg.apiKey(p).isEmpty()) return;
+            final String id = p.optString("id");
+            long now = System.currentTimeMillis();
+            synchronized (lastAutoSyncStart) {
+                Long prev = lastAutoSyncStart.get(id);
+                if (prev != null && now - prev < 15_000) return;
+                lastAutoSyncStart.put(id, now);
+            }
+            final JSONObject pp = new JSONObject(p.toString());
+            syncPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    syncProvider(pp);
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Periodic catalog refresh for every eligible provider. Interval 0 (default) = off. */
+    void periodicSync() {
+        try {
+            int intervalMin = cfg.settings().optInt("syncIntervalMin", 0);
+            if (intervalMin <= 0) return;
+            long intervalMs = intervalMin * 60_000L;
+            long now = System.currentTimeMillis();
+            JSONArray providers = cfg.providers();
+            for (int i = 0; i < providers.length(); i++) {
+                JSONObject p = providers.optJSONObject(i);
+                if (p == null || !p.optBoolean("enabled", true)) continue;
+                if (p.optString("baseUrl", "").isEmpty()) continue;
+                String auth = p.optString("auth", "bearer");
+                if (!"none".equals(auth) && cfg.apiKey(p).isEmpty()) continue;
+                JSONObject ls = p.optJSONObject("lastSync");
+                if (ls != null && now - ls.optLong("at", 0) < intervalMs) continue;
+                final JSONObject pp = new JSONObject(p.toString());
+                syncPool.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        syncProvider(pp);
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+            // A sync tick must never kill the scheduler.
+        }
+    }
+
+    private final Map<String, Long> lastAutoSyncStart = new HashMap<>();
 
     private static boolean isFinite(double d) {
         return !Double.isNaN(d) && !Double.isInfinite(d);

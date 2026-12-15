@@ -69,4 +69,15 @@ public class GatewayTest {
         assertEquals("connection", Util.errorKind(0, "connection refused"));
         assertEquals("timeout", Util.errorKind(0, "read timeout"));
     }
+
+    @Test
+    public void httpStatusIsExtractedFromExceptionMessages() {
+        assertEquals(401, Util.httpStatusFromMessage("HTTP 401: {\"error\":\"bad key\"}"));
+        assertEquals(429, Util.httpStatusFromMessage("HTTP 429: slow down"));
+        assertEquals(500, Util.httpStatusFromMessage("HTTP 500"));
+        assertEquals(0, Util.httpStatusFromMessage("connection refused"));
+        assertEquals(0, Util.httpStatusFromMessage(null));
+        // An HTTP-like number inside the body must not be mistaken for the status.
+        assertEquals(0, Util.httpStatusFromMessage("read timeout after HTTP-ish text"));
+    }
 }

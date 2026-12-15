@@ -150,8 +150,9 @@ public final class Admin {
             return;
         }
         if ("/api/provider".equals(p)) {
+            JSONObject saved;
             try {
-                cfg.upsertProvider(b);
+                saved = cfg.upsertProvider(b);
             } catch (Exception e) {
                 sendApiError(ex, 400, e.getMessage());
                 return;
@@ -159,6 +160,8 @@ public final class Admin {
             cfg.autoDefault();
             cfg.markDirty();
             sendState(ex);
+            // Saving a provider or its key must really connect and pull the catalog (in background).
+            gw.autoSyncProvider(saved);
             return;
         }
         if ("/api/provider/delete".equals(p)) {
@@ -174,13 +177,13 @@ public final class Admin {
                 sendApiError(ex, 404, "مزود غير موجود");
                 return;
             }
-            try {
-                JSONObject r = gw.fetchModels(pr);
-                r.put("state", cfg.publicState(status.running(), status.uptimeSec(), status.port()));
-                ex.sendJson(200, r);
-            } catch (Exception e) {
-                sendApiError(ex, 502, Util.redact(e.getMessage()));
+            JSONObject r = gw.syncProvider(pr);
+            r.put("state", cfg.publicState(status.running(), status.uptimeSec(), status.port()));
+            if (!r.optBoolean("ok", false)) {
+                sendApiError(ex, 502, r.optString("error", "fetch failed"));
+                return;
             }
+            ex.sendJson(200, r);
             return;
         }
         if ("/api/provider/test".equals(p)) {
@@ -199,7 +202,7 @@ public final class Admin {
                 result.put("status", 200);
                 result.put("message", "اتصال ناجح (" + r.optInt("total", 0) + " نموذج)");
             } catch (Exception e) {
-                int status = e instanceof HttpError ? ((HttpError) e).status : 0;
+                int status = e instanceof HttpError ? ((HttpError) e).status : Util.httpStatusFromMessage(e.getMessage());
                 String msg = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 if (msg.length() > 220) msg = msg.substring(0, 220);
                 result.put("ok", false);

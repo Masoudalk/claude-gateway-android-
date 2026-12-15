@@ -39,6 +39,8 @@ public class IntegrationTest {
     private String pid;
     private final AtomicReference<String> lastUpstreamBody = new AtomicReference<>("");
     private final AtomicReference<String> lastUpstreamPath = new AtomicReference<>("");
+    private final java.util.concurrent.ConcurrentLinkedQueue<String> allPaths =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final java.util.concurrent.ConcurrentLinkedQueue<String> forced = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final java.util.concurrent.atomic.AtomicInteger upstreamCalls = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -122,6 +124,7 @@ public class IntegrationTest {
             String headers = new String(head.toByteArray(), StandardCharsets.ISO_8859_1);
             String firstLine = headers.split("\r\n")[0];
             lastUpstreamPath.set(firstLine.split(" ")[1]);
+            allPaths.add(lastUpstreamPath.get());
             int len = 0;
             for (String line : headers.split("\r\n")) {
                 int c = line.indexOf(':');
@@ -635,5 +638,115 @@ public class IntegrationTest {
                 .put("strategy", "round_robin")
                 .put("steps", new org.json.JSONArray().put(u1).put(u2)));
         assertEquals("round_robin", cfg.combo(c.optString("id")).optString("strategy"));
+    }
+
+    // ---------------------------------------------------- provider discovery (spec section 2.1)
+
+    private JSONObject waitForSync(String providerName, long timeoutMs) throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            for (int i = 0; i < cfg.providers().length(); i++) {
+                JSONObject p = cfg.providers().getJSONObject(i);
+                if (providerName.equals(p.optString("name")) && p.has("lastSync")) return p.getJSONObject("lastSync");
+            }
+            Thread.sleep(100);
+        }
+        return null;
+    }
+
+    @Test
+    public void fetchModelsFollowsPagination() throws Exception {
+        forced.add("200 {\"data\":[{\"id\":\"pg-1\",\"display_name\":\"PG One\"},{\"id\":\"pg-2\"}],\"has_more\":true,\"last_id\":\"pg-2\"}");
+        forced.add("200 {\"data\":[{\"id\":\"pg-3\"}],\"has_more\":false}");
+        Resp r = call("POST", "/api/provider/fetch", new JSONObject().put("id", pid).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject j = new JSONObject(r.body);
+        assertTrue(j.toString(), j.optBoolean("ok"));
+        assertEquals(3, j.optInt("added"));
+        assertEquals(3, j.optInt("total"));
+        assertEquals(2, j.optInt("pages"));
+        boolean sawCursor = false;
+        for (String path : allPaths) if (path.contains("after_id=pg-2")) sawCursor = true;
+        assertTrue("second page must use the after_id cursor", sawCursor);
+        // IDs are kept exactly as the provider returned them; display_name seeds an empty alias only.
+        assertEquals("pg-1", cfg.model(pid + "::pg-1").optString("id"));
+        assertEquals("PG One", cfg.model(pid + "::pg-1").optString("alias"));
+        assertEquals("", cfg.model(pid + "::pg-2").optString("alias"));
+    }
+
+    @Test
+    public void resyncKeepsUserSettingsAndAddsNothingTwice() throws Exception {
+        forced.add("200 {\"data\":[{\"id\":\"rs-1\",\"context_length\":32000}]}");
+        call("POST", "/api/provider/fetch", new JSONObject().put("id", pid).toString(),
+                "x-admin-token", cfg.adminToken());
+        String uid = pid + "::rs-1";
+        cfg.updateModel(uid, new JSONObject().put("enabled", true).put("alias", "My Name"));
+        long ctxBefore = cfg.model(uid).optLong("ctx", 0);
+
+        forced.add("200 {\"data\":[{\"id\":\"rs-1\",\"context_length\":99000}]}");
+        Resp r = call("POST", "/api/provider/fetch", new JSONObject().put("id", pid).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject j = new JSONObject(r.body);
+        assertEquals(0, j.optInt("added"));
+        assertEquals(0, j.optInt("updated"));
+        assertEquals("My Name", cfg.model(uid).optString("alias"));
+        assertTrue(cfg.model(uid).optBoolean("enabled"));
+        assertEquals("an existing ctx must not be replaced by the catalog", ctxBefore, cfg.model(uid).optLong("ctx", 0));
+    }
+
+    @Test
+    public void failedSyncKeepsCatalogAndRecordsReason() throws Exception {
+        int before = cfg.models().length();
+        forced.add("401 {\"error\":{\"message\":\"invalid key\"}}");
+        Resp r = call("POST", "/api/provider/fetch", new JSONObject().put("id", pid).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(502, r.status);
+        assertEquals(before, cfg.models().length());
+        JSONObject prov = cfg.provider(pid);
+        assertFalse(prov.getJSONObject("lastSync").optBoolean("ok"));
+        assertTrue(prov.getJSONObject("lastSync").optString("error").contains("invalid key"));
+        assertFalse(prov.getJSONObject("lastTest").optBoolean("ok"));
+    }
+
+    @Test
+    public void providerSaveTriggersAutoSync() throws Exception {
+        forced.add("200 {\"data\":[{\"id\":\"auto-1\"}]}");
+        Resp r = call("POST", "/api/provider", new JSONObject()
+                .put("name", "Auto Sync Prov").put("type", "openai")
+                .put("baseUrl", "http://127.0.0.1:" + upstreamSocket.getLocalPort() + "/v1/auto")
+                .put("apiKey", "sk-auto").put("auth", "bearer").toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject ls = waitForSync("Auto Sync Prov", 8000);
+        assertNotNull("saving a provider must auto-sync its catalog", ls);
+        assertTrue(ls.toString(), ls.optBoolean("ok"));
+        assertEquals(1, ls.optInt("added"));
+        String autoPid = null;
+        for (int i = 0; i < cfg.providers().length(); i++) {
+            JSONObject p = cfg.providers().getJSONObject(i);
+            if ("Auto Sync Prov".equals(p.optString("name"))) autoPid = p.optString("id");
+        }
+        assertNotNull(autoPid);
+        assertNotNull(cfg.model(autoPid + "::auto-1"));
+    }
+
+    @Test
+    public void periodicSyncRespectsInterval() throws Exception {
+        app.gateway().periodicSync(); // interval 0 = off
+        assertEquals(0, upstreamCalls.get());
+
+        forced.add("200 {\"data\":[{\"id\":\"per-1\"}]}");
+        cfg.applySettings(new JSONObject().put("syncIntervalMin", 60));
+        app.gateway().periodicSync();
+        JSONObject ls = waitForSync("Mock", 8000);
+        assertNotNull("periodic sync must run when the interval elapsed", ls);
+        assertTrue(ls.optBoolean("ok"));
+        assertEquals(1, upstreamCalls.get());
+
+        app.gateway().periodicSync(); // still inside the interval: no second call
+        Thread.sleep(400);
+        assertEquals(1, upstreamCalls.get());
     }
 }

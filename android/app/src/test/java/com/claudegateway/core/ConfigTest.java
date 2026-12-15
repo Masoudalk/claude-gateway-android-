@@ -224,6 +224,21 @@ public class ConfigTest {
     }
 
     @Test
+    public void providerSyncMetadataPersistsAcrossReload() throws Exception {
+        Config c = open();
+        JSONObject p = provider(c, "sk-sync-123456");
+        String id = p.optString("id");
+        c.setProviderSync(id, new JSONObject().put("ok", true).put("added", 3).put("at", 123L));
+        c.save();
+        Config reloaded = new Config(new File(tmp.getRoot(), "config.json"), new FakeVault());
+        reloaded.load();
+        JSONObject ls = reloaded.provider(id).getJSONObject("lastSync");
+        assertTrue(ls.optBoolean("ok"));
+        assertEquals(3, ls.optInt("added"));
+        assertEquals(123L, ls.optLong("at"));
+    }
+
+    @Test
     public void csvContainsHeaderAndRows() throws Exception {
         Config c = open();
         String csv = c.modelsCsv();
