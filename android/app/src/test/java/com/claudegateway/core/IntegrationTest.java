@@ -226,6 +226,8 @@ public class IntegrationTest {
         int status;
         String body;
         String type;
+        final java.util.Map<String, String> headers =
+                new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     }
 
     private Resp call(String method, String path, String body, String... headers) throws Exception {
@@ -247,6 +249,11 @@ public class IntegrationTest {
         Resp r = new Resp();
         r.status = c.getResponseCode();
         r.type = c.getContentType();
+        for (java.util.Map.Entry<String, java.util.List<String>> e : c.getHeaderFields().entrySet()) {
+            if (e.getKey() != null && e.getValue() != null && !e.getValue().isEmpty()) {
+                r.headers.put(e.getKey(), e.getValue().get(0));
+            }
+        }
         InputStream in = r.status >= 400 ? c.getErrorStream() : c.getInputStream();
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         if (in != null) {
@@ -261,7 +268,7 @@ public class IntegrationTest {
     }
 
     private String messageBody(boolean stream) {
-        return messageBody(stream, "claude-sonnet-4");
+        return messageBody(stream, "mock-1");
     }
 
     private String messageBody(boolean stream, String model) {
@@ -274,7 +281,7 @@ public class IntegrationTest {
         String first = cfg.settings().optString("defaultModel");
         JSONObject m2 = cfg.addManualModel(pid, "mock-2", "Backup");
         cfg.updateModel(m2.optString("uid"), new JSONObject().put("enabled", true));
-        JSONObject combo = new JSONObject().put("name", "chain").put("strategy", "fallback")
+        JSONObject combo = new JSONObject().put("name", "chain").put("strategy", "priority_sequential")
                 .put("steps", new org.json.JSONArray().put(first).put(m2.optString("uid")));
         cfg.upsertCombo(combo);
     }
@@ -390,7 +397,7 @@ public class IntegrationTest {
         assertEquals(200, logResponse.status);
         JSONObject logJson = new JSONObject(logResponse.body);
         JSONObject row = logJson.getJSONArray("log").getJSONObject(0);
-        assertEquals("claude-sonnet-4", row.optString("requestedModel"));
+        assertEquals("mock-1", row.optString("requestedModel"));
         assertEquals("mock-1", row.optString("model"));
         assertEquals(1, row.getJSONArray("attempts").length());
         assertEquals("mock-1", row.getJSONArray("attempts").getJSONObject(0).optString("model"));
@@ -491,5 +498,142 @@ public class IntegrationTest {
 
         Resp bad = call("POST", "/api/settings", "{", "x-admin-token", cfg.adminToken());
         assertEquals(400, bad.status);
+    }
+
+    // ---------------------------------------------------- model resolution (spec section 3)
+
+    @Test
+    public void unknownModelIsRejectedWithClearNotFound() throws Exception {
+        Resp r = call("POST", "/v1/messages", messageBody(false, "totally-unknown-model"));
+        assertEquals(404, r.status);
+        JSONObject er = new JSONObject(r.body).getJSONObject("error");
+        assertEquals("not_found_error", er.optString("type"));
+        assertTrue(er.optString("message").contains("totally-unknown-model"));
+        assertEquals(0, upstreamCalls.get());
+    }
+
+    @Test
+    public void unmappedTierIsNotSilentlyDefaulted() throws Exception {
+        // A default model exists, but an unmapped tier request must fail loudly, not hide behind it.
+        assertFalse(cfg.settings().optString("defaultModel").isEmpty());
+        Resp r = call("POST", "/v1/messages", messageBody(false, "claude-haiku-4-5"));
+        assertEquals(404, r.status);
+        assertEquals("not_found_error", new JSONObject(r.body).getJSONObject("error").optString("type"));
+        assertEquals(0, upstreamCalls.get());
+    }
+
+    @Test
+    public void tierMappingRoutesNativeClaudeNamesToConfiguredModel() throws Exception {
+        String uid = cfg.settings().optString("defaultModel");
+        cfg.applySettings(new JSONObject().put("map",
+                new JSONObject().put("sonnet", uid)));
+        Resp r = call("POST", "/v1/messages", messageBody(false, "claude-sonnet-4-5-20250929"));
+        assertEquals(200, r.status);
+        assertEquals("mock-1", new JSONObject(lastUpstreamBody.get()).optString("model"));
+        JSONObject row = lastLogEntry();
+        assertEquals("sonnet-tier", row.optString("resolutionSource"));
+        assertEquals("sonnet", row.optString("tier"));
+        assertEquals(uid, row.optString("resolvedUid"));
+    }
+
+    @Test
+    public void disabledModelExplicitRequestGivesClear409() throws Exception {
+        String uid = cfg.settings().optString("defaultModel");
+        cfg.updateModel(uid, new JSONObject().put("enabled", false));
+        Resp r = call("POST", "/v1/messages", messageBody(false, "mock-1"));
+        assertEquals(409, r.status);
+        assertTrue(r.body.contains("معطّل"));
+        assertEquals(0, upstreamCalls.get());
+    }
+
+    @Test
+    public void discoveryAliasResolvesAndNeverReachesTheProvider() throws Exception {
+        Resp r = call("POST", "/v1/messages", messageBody(false, "claude/" + pid + "/mock-1"));
+        assertEquals(200, r.status);
+        // The alias is unwrapped: the provider must receive the original model id.
+        assertEquals("mock-1", new JSONObject(lastUpstreamBody.get()).optString("model"));
+        JSONObject row = lastLogEntry();
+        assertEquals("discovery-alias", row.optString("resolutionSource"));
+    }
+
+    // ---------------------------------------------------- request tracing (spec section 8)
+
+    @Test
+    public void gatewayCorrelationHeadersArePresent() throws Exception {
+        Resp r = call("POST", "/v1/messages", messageBody(false));
+        assertEquals(200, r.status);
+        assertFalse(r.headers.get("x-gateway-request-id").isEmpty());
+        assertEquals(pid + "/mock-1", r.headers.get("x-gateway-routed-via"));
+    }
+
+    @Test
+    public void resolutionDetailsAreLogged() throws Exception {
+        Resp r = call("POST", "/v1/messages", messageBody(false));
+        assertEquals(200, r.status);
+        JSONObject row = lastLogEntry();
+        assertEquals("direct", row.optString("resolutionSource"));
+        assertEquals(cfg.settings().optString("defaultModel"), row.optString("resolvedUid"));
+        assertEquals("mock-1", row.optString("upstreamModel"));
+        assertEquals("single", row.optString("strategy"));
+    }
+
+    // ---------------------------------------------------- routing strategies (spec section 7)
+
+    private String addEnabledModel(String id) throws Exception {
+        JSONObject m = cfg.addManualModel(pid, id, "");
+        String uid = m.optString("uid");
+        cfg.updateModel(uid, new JSONObject().put("enabled", true));
+        return uid;
+    }
+
+    @Test
+    public void roundRobinStrategyRotatesThePrimaryPerRequest() throws Exception {
+        String u1 = cfg.settings().optString("defaultModel");
+        String u2 = addEnabledModel("mock-2");
+        String u3 = addEnabledModel("mock-3");
+        cfg.upsertCombo(new JSONObject().put("name", "rr").put("strategy", "round_robin")
+                .put("steps", new org.json.JSONArray().put(u1).put(u2).put(u3)));
+        String[] expected = {"mock-1", "mock-2", "mock-3"};
+        for (int i = 0; i < 3; i++) {
+            Resp r = call("POST", "/v1/messages", messageBody(false, "rr"));
+            assertEquals(200, r.status);
+            assertEquals("request " + i, expected[i], new JSONObject(lastUpstreamBody.get()).optString("model"));
+        }
+    }
+
+    @Test
+    public void randomFallbackKeepsPrimaryFirstAndVariesBackups() throws Exception {
+        org.json.JSONArray steps = new org.json.JSONArray();
+        String u1 = cfg.settings().optString("defaultModel");
+        steps.put(u1);
+        for (String id : new String[]{"mock-2", "mock-3", "mock-4", "mock-5"}) steps.put(addEnabledModel(id));
+        cfg.upsertCombo(new JSONObject().put("name", "rf").put("strategy", "random_fallback").put("steps", steps));
+        java.util.Set<String> seconds = new java.util.HashSet<>();
+        for (int i = 0; i < 12; i++) {
+            forced.add("500 {\"error\":{\"message\":\"boom\"}}");
+            Resp r = call("POST", "/v1/messages", messageBody(false, "rf"));
+            assertEquals(200, r.status);
+            JSONObject row = lastLogEntry();
+            assertEquals("primary must stay first", "mock-1", row.getJSONArray("attempts").getJSONObject(0).optString("model"));
+            String second = row.getJSONArray("attempts").getJSONObject(1).optString("model");
+            assertFalse("backup repeated the primary", "mock-1".equals(second));
+            seconds.add(second);
+        }
+        assertTrue("backups must actually vary, got " + seconds, seconds.size() >= 2);
+    }
+
+    @Test
+    public void prioritySequentialStrategyIsNotForcedOnSave() throws Exception {
+        // Saving a combo must preserve the requested strategy instead of overwriting it.
+        String u1 = cfg.settings().optString("defaultModel");
+        String u2 = addEnabledModel("mock-2");
+        JSONObject c = cfg.upsertCombo(new JSONObject().put("name", "keep-rf")
+                .put("strategy", "random_fallback")
+                .put("steps", new org.json.JSONArray().put(u1).put(u2)));
+        assertEquals("random_fallback", c.optString("strategy"));
+        cfg.upsertCombo(new JSONObject().put("id", c.optString("id")).put("name", "keep-rf")
+                .put("strategy", "round_robin")
+                .put("steps", new org.json.JSONArray().put(u1).put(u2)));
+        assertEquals("round_robin", cfg.combo(c.optString("id")).optString("strategy"));
     }
 }

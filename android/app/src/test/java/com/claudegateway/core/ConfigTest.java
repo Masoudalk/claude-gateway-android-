@@ -217,7 +217,8 @@ public class ConfigTest {
                 .put("steps", new org.json.JSONArray().put(b.optString("uid")).put(a.optString("uid")));
         JSONObject combo = c.upsertCombo(route);
         c.markDirty();
-        assertEquals("fallback", combo.optString("strategy"));
+        // Unknown/legacy strategy names normalize to priority_sequential; the user's step order is the contract.
+        assertEquals("priority_sequential", combo.optString("strategy"));
         assertEquals(b.optString("uid"), combo.getJSONArray("steps").optString(0));
         assertFalse(combo.has("rr"));
     }

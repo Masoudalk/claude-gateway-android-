@@ -46,6 +46,51 @@ public final class Gateway {
         }
     }
 
+    /** Outcome of turning a client-supplied model name into a routing target. */
+    public static final class Resolution {
+        public final Target target;
+        /** "direct" | "combo" | "discovery-alias" | "haiku-tier" | "sonnet-tier" | "opus-tier" | "default" */
+        public final String source;
+        public final String tier;
+        public final String comboId;
+        public final String comboName;
+        public final String resolvedUid;
+        public final String strategy;
+        public final String requestedModel;
+        public final int errorStatus;
+        public final String errorType;
+        public final String errorText;
+
+        private Resolution(Target target, String source, String tier, String requestedModel,
+                           int errorStatus, String errorType, String errorText) {
+            this.target = target;
+            this.source = source;
+            this.tier = tier;
+            this.comboId = target != null && target.combo != null ? target.combo.optString("id") : "";
+            this.comboName = target != null && target.combo != null ? target.combo.optString("name") : "";
+            this.resolvedUid = target != null && target.model != null ? target.model.optString("uid") : "";
+            this.strategy = target != null && target.combo != null ? comboStrategy(target.combo) : "single";
+            this.requestedModel = requestedModel;
+            this.errorStatus = errorStatus;
+            this.errorType = errorType;
+            this.errorText = errorText;
+        }
+
+        static Resolution of(Target t, String source, String tier, String requested) {
+            return new Resolution(t, source, tier, requested, 0, null, null);
+        }
+
+        static Resolution error(int status, String type, String text, String requested) {
+            return new Resolution(null, "", "", requested, status, type, text);
+        }
+
+        static String comboStrategy(JSONObject c) {
+            String s = c == null ? "" : c.optString("strategy", "");
+            if ("random_fallback".equals(s) || "round_robin".equals(s)) return s;
+            return "priority_sequential";
+        }
+    }
+
     private static final class UpResult {
         Upstream.Call call;
         JSONObject model;
@@ -81,69 +126,58 @@ public final class Gateway {
 
     // ------------------------------------------------------------ target selection
 
-    public Target findTarget(String name) throws Exception {
-        JSONArray combos = cfg.combos();
-        if (name != null && !name.isEmpty()) {
+    /**
+     * Resolves a client-supplied model name to a routing target.
+     * Priority: combo name -> direct model (id/alias/uid) -> discovery alias ->
+     * default model (only when the request names no model) -> tier mapping -> explicit error.
+     * Unknown names never silently fall back to the default model and ad-hoc models are
+     * never created: an unknown name is a clear {@code model_not_found} error.
+     */
+    public Resolution resolve(String name) throws Exception {
+        String req = name == null ? "" : name.trim();
+        if (!req.isEmpty()) {
+            JSONArray combos = cfg.combos();
             for (int i = 0; i < combos.length(); i++) {
                 JSONObject c = combos.optJSONObject(i);
-                if (c != null && name.equals(c.optString("name"))) return new Target(null, c);
+                if (c != null && req.equals(c.optString("name"))) return Resolution.of(new Target(null, c), "combo", "", req);
             }
-        }
-        if (name != null && !name.isEmpty()) {
-            JSONObject m = hit(name, true);
-            if (m == null) m = hit(name, false);
-            if (m != null) return new Target(m, null);
-        }
-        String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        String[] kinds = {"haiku", "sonnet", "opus"};
-        for (String k : kinds) {
-            if (n.contains(k)) {
-                JSONObject t = cfg.resolveSelection(cfg.settings().getJSONObject("map").optString(k));
-                if (t != null) {
-                    JSONObject m = t.optJSONObject("model");
-                    JSONObject c = t.optJSONObject("combo");
-                    if (m != null || c != null) return new Target(m, c);
+            JSONObject m = hit(req, true);
+            if (m == null) m = hit(req, false);
+            if (m != null) return Resolution.of(new Target(m, null), "direct", "", req);
+            if (req.startsWith("claude/")) {
+                String uid = cfg.unalias(req);
+                if (uid != null) {
+                    if (uid.startsWith("combo:")) {
+                        JSONObject c = cfg.combo(uid.substring("combo:".length()));
+                        if (c != null) return Resolution.of(new Target(null, c), "discovery-alias", "", req);
+                    } else {
+                        JSONObject am = cfg.model(uid);
+                        if (am != null) return Resolution.of(new Target(am, null), "discovery-alias", "", req);
+                    }
                 }
             }
-        }
-        JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
-        if (def != null) {
-            JSONObject dm = def.optJSONObject("model");
-            JSONObject dc = def.optJSONObject("combo");
-            if (dm != null || dc != null) return new Target(dm, dc);
-        }
-        if (name != null && name.contains("/")) {
-            JSONObject provider = null;
-            if (def != null && def.optJSONObject("model") != null) {
-                provider = cfg.provider(def.getJSONObject("model").optString("provider"));
+        } else {
+            JSONObject def = cfg.resolveSelection(cfg.settings().optString("defaultModel", ""));
+            if (def != null && (def.optJSONObject("model") != null || def.optJSONObject("combo") != null)) {
+                return Resolution.of(new Target(def.optJSONObject("model"), def.optJSONObject("combo")), "default", "", req);
             }
-            if (provider == null && cfg.providers().length() > 0) provider = cfg.providers().optJSONObject(0);
-            if (provider != null) {
-                JSONObject m = cfg.newModel(provider.optString("id"), name, null);
-                m.put("enabled", true);
-                m.put("adhoc", true);
-                return new Target(m, null);
-            }
+            return Resolution.error(400, "invalid_request_error",
+                    "لم يُرسل الطلب أي نموذج، ولا يوجد نموذج افتراضي مضبوط في الإعدادات.", req);
         }
-        JSONObject first = null;
-        JSONObject models = cfg.models();
-        Iterator<String> it = models.keys();
-        while (it.hasNext()) {
-            JSONObject m = models.optJSONObject(it.next());
-            if (m == null) continue;
-            if ("chat".equals(m.optString("kind"))) {
-                if (m.optBoolean("enabled")) return new Target(m, null);
-                if (first == null) first = m;
+        String n = req.toLowerCase(Locale.ROOT);
+        for (String k : new String[]{"haiku", "sonnet", "opus"}) {
+            if (!n.contains(k)) continue;
+            JSONObject t = cfg.resolveSelection(cfg.settings().getJSONObject("map").optString(k, ""));
+            if (t != null && (t.optJSONObject("model") != null || t.optJSONObject("combo") != null)) {
+                return Resolution.of(new Target(t.optJSONObject("model"), t.optJSONObject("combo")), k + "-tier", k, req);
             }
+            return Resolution.error(404, "not_found_error",
+                    "النموذج \"" + req + "\" غير معروف، وخريطة فئة \"" + k + "\" غير مضبوطة."
+                            + " اضبط الفئة المستهدفة من صفحة Claude Code أو أضف النموذج إلى الكاتالوج.", req);
         }
-        if (first == null) {
-            it = models.keys();
-            while (it.hasNext()) {
-                JSONObject m = models.optJSONObject(it.next());
-                if (m != null) { first = m; break; }
-            }
-        }
-        return first == null ? null : new Target(first, null);
+        return Resolution.error(404, "not_found_error",
+                "النموذج \"" + req + "\" غير معروف. أضفه من صفحة النماذج أو حدّث قائمة مزوده."
+                        + " لا يتم تحويل الطلب بصمت إلى النموذج الافتراضي.", req);
     }
 
     private JSONObject hit(String name, boolean enabledOnly) throws JSONException {
@@ -195,8 +229,35 @@ public final class Gateway {
             if (!cfg.providerEnabled(m.optString("provider"))) continue;
             if (seen.add(uid)) out.add(m);
         }
+        if (t.combo != null && out.size() > 1) {
+            String strategy = Resolution.comboStrategy(t.combo);
+            if ("random_fallback".equals(strategy)) {
+                // The primary (first step) is a user contract; only the backups are randomized.
+                JSONObject primary = out.get(0);
+                List<JSONObject> rest = new ArrayList<>(out.subList(1, out.size()));
+                Collections.shuffle(rest);
+                out = new ArrayList<>();
+                out.add(primary);
+                out.addAll(rest);
+            } else if ("round_robin".equals(strategy)) {
+                String cid = t.combo.optString("id", "");
+                int cur;
+                synchronized (rrCursors) {
+                    Integer v = rrCursors.get(cid);
+                    cur = v == null ? 0 : v;
+                    rrCursors.put(cid, cur + 1);
+                }
+                int shift = ((cur % out.size()) + out.size()) % out.size();
+                List<JSONObject> rot = new ArrayList<>();
+                for (int i = 0; i < out.size(); i++) rot.add(out.get((i + shift) % out.size()));
+                out = rot;
+            }
+        }
         return out;
     }
+
+    /** Round-robin cursors are runtime state; the persisted step order is the contract. */
+    private final Map<String, Integer> rrCursors = new HashMap<>();
 
     // ------------------------------------------------------------ models discovery
 
@@ -286,36 +347,38 @@ public final class Gateway {
             boolean hasImages = body.toString().contains("\"type\":\"image\"");
             log.kind(operationId, body.optBoolean("stream", false), hasTools, hasImages);
         }
+        Map<String, String> gh = cors();
+        gh.put("x-gateway-request-id", operationId);
         try {
-            Target tgt;
+            Resolution res;
             try {
-                tgt = findTarget(body.optString("model", ""));
+                res = resolve(body.optString("model", ""));
             } catch (Exception e) {
                 log.complete(operationId, 500, System.currentTimeMillis() - t0,
                         "target resolution: " + Util.redact(String.valueOf(e.getMessage())), 0, 0, 0);
-                ex.sendJson(500, Util.errObj("تعذر تحديد النموذج المطلوب.", "api_error"), cors());
+                ex.sendJson(500, Util.errObj("تعذر تحديد النموذج المطلوب.", "api_error"), gh);
                 return;
             }
-            if (tgt == null) {
-                log.complete(operationId, 400, System.currentTimeMillis() - t0,
-                        "لا توجد نماذج متاحة للاختيار", 0, 0, 0);
-                ex.sendJson(400, Util.errObj("لا توجد نماذج. افتح لوحة التحكم وأضف مزوداً.", "invalid_request_error"), cors());
+            if (res.target == null) {
+                log.complete(operationId, res.errorStatus, System.currentTimeMillis() - t0, res.errorText, 0, 0, 0);
+                ex.sendJson(res.errorStatus, Util.errObj(res.errorText, res.errorType), gh);
                 return;
             }
-            handleResolvedMessage(ex, body, tgt, t0, operationId);
+            log.resolution(operationId, res);
+            handleResolvedMessage(ex, body, res.target, t0, operationId, gh);
         } catch (Exception e) {
             if (log.isActive(operationId)) {
                 String note = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 log.complete(operationId, 529, System.currentTimeMillis() - t0, note, 0, 0, 0);
             }
-            if (!ex.responded()) sendErr(ex, error(529, abortOrMessage(e), null, 0));
+            if (!ex.responded()) sendErr(ex, error(529, abortOrMessage(e), null, 0), gh);
         } finally {
             log.finish(operationId);
         }
     }
 
     private void handleResolvedMessage(Exchange ex, JSONObject body, Target tgt,
-                                       long t0, String operationId) throws Exception {
+                                       long t0, String operationId, Map<String, String> gh) throws Exception {
         JSONObject sg = null;
         JSONArray sgs = body.optJSONArray("safeguards");
         if (sgs != null) for (int i = 0; i < sgs.length(); i++) {
@@ -334,13 +397,13 @@ public final class Gateway {
             JSONObject er = error(529, abortOrMessage(e), null, 0);
             cfg.usage(null, 0, 0, true);
             log.complete(operationId, 529, System.currentTimeMillis() - t0, er.optString("text"), 0, 0, 0);
-            sendErr(ex, er);
+            sendErr(ex, er, gh);
             return;
         }
         if (u.error != null) {
             cfg.usage(u.error.optJSONObject("model"), 0, 0, true);
             addLogError(tgt, u.error, t0, operationId);
-            sendErr(ex, u.error);
+            sendErr(ex, u.error, gh);
             return;
         }
         Upstream.Call call = u.call;
@@ -349,9 +412,11 @@ public final class Gateway {
         if (provider == null) {
             call.release();
             log.complete(operationId, 529, System.currentTimeMillis() - t0, "provider missing", 0, 0, 0);
-            sendErr(ex, error(529, "provider missing", um, 0));
+            sendErr(ex, error(529, "provider missing", um, 0), gh);
             return;
         }
+        // The model that actually executed the request: provider id + the original upstream model id.
+        gh.put("x-gateway-routed-via", um.optString("provider", "") + "/" + um.optString("id", ""));
         String name = um.optString("alias", um.optString("id"));
         String reqName = body.optString("model", name);
         if (reqName.isEmpty()) reqName = name;
@@ -367,7 +432,7 @@ public final class Gateway {
                     call.release();
                     markFail(um, 529, "bad json");
                     log.complete(operationId, 529, System.currentTimeMillis() - t0, "upstream returned invalid JSON", 0, 0, 0);
-                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0));
+                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0), gh);
                     return;
                 }
                 call.release();
@@ -377,16 +442,16 @@ public final class Gateway {
                 fin(um, name, (int) (j.optJSONObject("usage") == null ? est : j.getJSONObject("usage").optLong("input_tokens", est)),
                         (int) (j.optJSONObject("usage") == null ? 0 : j.getJSONObject("usage").optLong("output_tokens", 0)),
                         "anthropic", started, operationId);
-                ex.sendJson(200, j, cors());
+                ex.sendJson(200, j, gh);
                 return;
             }
             if (sg != null) {
-                passStreamSG(call, ex, body, sg, um, abort, idleMs);
+                passStreamSG(call, ex, body, sg, um, abort, idleMs, gh);
                 call.release();
                 fin(um, name, est, 0, "anthropic stream", started, operationId);
                 return;
             }
-            boolean stalled = passthrough(call, ex, abort, idleMs);
+            boolean stalled = passthrough(call, ex, abort, idleMs, gh);
             call.release();
             if (stalled) markFail(um, 529, "stalled");
             fin(um, name, est, 0, "anthropic stream", started, operationId);
@@ -401,7 +466,7 @@ public final class Gateway {
                 call.release();
                 markFail(um, 529, "bad json");
                 log.complete(operationId, 529, System.currentTimeMillis() - t0, "upstream returned invalid JSON", 0, 0, 0);
-                    sendErr(ex, error(529, "upstream returned invalid JSON", um, 0));
+                sendErr(ex, error(529, "upstream returned invalid JSON", um, 0), gh);
                 return;
             }
             call.release();
@@ -412,9 +477,9 @@ public final class Gateway {
                     (int) (msg.optJSONObject("usage") == null ? 0 : msg.getJSONObject("usage").optLong("output_tokens", 0)),
                     call.emulated ? "emulated tools" : ("tool_use".equals(msg.optString("stop_reason")) ? "tool_use" : "text"), started, operationId);
             if (!stream) {
-                ex.sendJson(200, msg, cors());
+                ex.sendJson(200, msg, gh);
             } else {
-                Sse sse = ex.sse(cors());
+                Sse sse = ex.sse(gh);
                 Translate.writeSSE(sse, msg);
                 sse.end();
             }
@@ -429,7 +494,7 @@ public final class Gateway {
                 return safeguardFor(body, sgRef, blocks, um, abort);
             }
         };
-        Sse sse = ex.sse(cors());
+        Sse sse = ex.sse(gh);
         log.markStreaming(operationId);
         JSONObject out = streamOpenAI(call, sse, reqName, abort, idleMs, back, sgFn, um);
         call.release();
@@ -473,6 +538,12 @@ public final class Gateway {
 
     private UpResult upstream(Target tgt, JSONObject b, boolean stream, Upstream.Abort abort, int est, String operationId) throws Exception {
         List<JSONObject> chain = chainFor(tgt);
+        if (tgt.model != null && !tgt.model.optBoolean("enabled", false)) {
+            // An explicitly requested but disabled model must say so, not fail as "no route".
+            UpResult r = new UpResult();
+            r.error = error(409, "النموذج المطلوب معطّل. فعّله من صفحة النماذج أو اختر نموذجاً آخر.", tgt.model, 0);
+            return r;
+        }
         boolean blocked = cfg.overBudget();
         List<JSONObject> cands = new ArrayList<>();
         for (JSONObject m : chain) {
@@ -638,11 +709,11 @@ public final class Gateway {
         return label + (status > 0 ? " (" + status + ")" : "") + (t.isEmpty() ? "" : ": " + t);
     }
 
-    private void sendErr(Exchange ex, JSONObject er) throws Exception {
+    private void sendErr(Exchange ex, JSONObject er, Map<String, String> gh) throws Exception {
         int st = er.optInt("status", 529);
         if (st == 502 || st == 504 || st == 408 || st == 0) st = 529;
         String type = Util.errorType(st);
-        Map<String, String> h = cors();
+        Map<String, String> h = new HashMap<>(gh);
         if (er.optLong("retryAfter", 0) > 0) h.put("retry-after", String.valueOf(er.optLong("retryAfter")));
         String msg = er.optString("text", "");
         try {
@@ -764,8 +835,9 @@ public final class Gateway {
 
     // ------------------------------------------------------------ anthropic passthrough
 
-    private boolean passthrough(Upstream.Call call, Exchange ex, Upstream.Abort abort, int idleMs) throws Exception {
-        Sse sse = ex.sse(cors());
+    private boolean passthrough(Upstream.Call call, Exchange ex, Upstream.Abort abort, int idleMs,
+                                Map<String, String> gh) throws Exception {
+        Sse sse = ex.sse(gh);
         boolean stalled = false;
         byte[] buf = new byte[8192];
         int n;
@@ -1238,8 +1310,8 @@ public final class Gateway {
     }
 
     private void passStreamSG(Upstream.Call call, Exchange ex, JSONObject body, JSONObject sg, JSONObject um,
-                              Upstream.Abort abort, int idleMs) throws Exception {
-        Sse sse = ex.sse(cors());
+                              Upstream.Abort abort, int idleMs, Map<String, String> gh) throws Exception {
+        Sse sse = ex.sse(gh);
         BufferedReader rd = new BufferedReader(new InputStreamReader(call.in, StandardCharsets.UTF_8), 16384);
         final JSONObject[] held = new JSONObject[1];
         final JSONObject tools = new JSONObject();

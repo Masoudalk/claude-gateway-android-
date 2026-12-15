@@ -79,6 +79,7 @@ public final class Config {
         map.put("sonnet", "");
         map.put("opus", "");
         s.put("map", map);
+        s.put("ccAliases", true);
         s.put("fallbackModel", "");
         s.put("maxTokensCap", 16384);
         s.put("temperature", "");
@@ -385,6 +386,7 @@ public final class Config {
         if (!settings.has("accessKeyEnc")) settings.put("accessKeyEnc", "");
         if (!settings.has("port")) settings.put("port", 4000);
         if (!settings.has("wakeLock")) settings.put("wakeLock", false);
+        if (!settings.has("ccAliases")) settings.put("ccAliases", true);
         settings.remove("stripTools");
 
         JSONArray providers = root.optJSONArray("providers");
@@ -474,8 +476,10 @@ public final class Config {
                 if (models.has(u)) steps.put(u);
             }
             c.put("steps", steps);
-            // Routing order is user-defined and deterministic; never preserve legacy round-robin state.
-            c.put("strategy", "fallback");
+            // Legacy configs stored "fallback" or nothing: ordered steps mean priority_sequential.
+            String strat = c.optString("strategy", "");
+            if (!"random_fallback".equals(strat) && !"round_robin".equals(strat)) strat = "priority_sequential";
+            c.put("strategy", strat);
             c.remove("rr");
             cleanCombos.put(c);
         }
@@ -786,6 +790,11 @@ public final class Config {
             for (String flag : new String[]{"noImages", "noSystem", "mergeRoles"}) {
                 if (patch.has(flag)) m.put(flag, patch.optBoolean(flag));
             }
+            if (patch.has("ccAlias")) {
+                Object v = patch.opt("ccAlias");
+                if (v == null || v == JSONObject.NULL) m.remove("ccAlias");
+                else m.put("ccAlias", Boolean.valueOf(String.valueOf(v)));
+            }
             if (patch.optBoolean("default", false)) root.getJSONObject("settings").put("defaultModel", uid);
             if (patch.has("enabled") && patch.optBoolean("enabled")) autoDefaultLocked();
             dirty = true;
@@ -875,6 +884,72 @@ public final class Config {
         }
     }
 
+    // ------------------------------------------------------------ Claude Code discovery aliases
+
+    /**
+     * The "claude/&lt;provider&gt;/&lt;id&gt;" mirror that lets non-Claude models pass Claude Code's
+     * discovery filter (the /model picker only lists ids starting with claude/anthropic).
+     * Returns null when aliasing is off, or when the id is already a real Claude-style name
+     * that must never be wrapped.
+     */
+    public String aliasFor(JSONObject m) throws JSONException {
+        if (m == null) return null;
+        String id = m.optString("id", "");
+        // Claude Code's discovery filter already accepts any claude*/anthropic* id, so real
+        // Claude-style names must never be wrapped — wrapping them would only mangle them.
+        if (id.startsWith("claude") || id.startsWith("anthropic")) return null;
+        if (!ccAliasEnabled(m)) return null;
+        return "claude/" + m.optString("provider", "") + "/" + id;
+    }
+
+    /** Combo mirror: "claude/combo/&lt;combo id&gt;". Gated by the global toggle only. */
+    public String comboAlias(JSONObject c) throws JSONException {
+        if (c == null) return null;
+        synchronized (lock) {
+            if (!root.getJSONObject("settings").optBoolean("ccAliases", true)) return null;
+        }
+        return "claude/combo/" + c.optString("id", "");
+    }
+
+    /** Three-level gate, most specific wins: model -> provider -> global setting. */
+    private boolean ccAliasEnabled(JSONObject m) throws JSONException {
+        synchronized (lock) {
+            if (m.has("ccAlias")) return m.optBoolean("ccAlias");
+            JSONObject p = providerLocked(m.optString("provider", ""));
+            if (p != null && p.has("ccAlias")) return p.optBoolean("ccAlias");
+            return root.getJSONObject("settings").optBoolean("ccAliases", true);
+        }
+    }
+
+    /**
+     * Reverse mapping for discovery aliases: model uid, "combo:&lt;id&gt;", or null.
+     * Deliberately ignores the on/off toggles — a client that already knows an alias must keep
+     * working after the toggle flips, and the alias never reaches the provider (resolution
+     * returns the original model object, whose id is what Upstream sends).
+     * A model match wins over a combo match when both could parse.
+     */
+    public String unalias(String name) throws JSONException {
+        if (name == null || !name.startsWith("claude/")) return null;
+        String rest = name.substring("claude/".length());
+        if (rest.isEmpty()) return null;
+        synchronized (lock) {
+            int slash = rest.indexOf('/');
+            if (slash > 0 && slash < rest.length() - 1) {
+                String uid = rest.substring(0, slash) + "::" + rest.substring(slash + 1);
+                if (root.getJSONObject("models").has(uid)) return uid;
+            }
+            if (rest.startsWith("combo/")) {
+                String cid = rest.substring("combo/".length());
+                JSONArray combos = root.getJSONArray("combos");
+                for (int i = 0; i < combos.length(); i++) {
+                    JSONObject c = combos.optJSONObject(i);
+                    if (c != null && !cid.isEmpty() && cid.equals(c.optString("id"))) return "combo:" + cid;
+                }
+            }
+        }
+        return null;
+    }
+
     // ------------------------------------------------------------ providers / combos
 
     public JSONObject upsertProvider(JSONObject b) throws JSONException {
@@ -904,7 +979,8 @@ public final class Config {
             if (p == null) {
                 p = new JSONObject();
                 String name = b.optString("name", "مزود");
-                p.put("id", Util.slug(name) + "-" + Integer.toString((int) (Math.random() * 46656), 36));
+                // Clean, stable, unique ids: they appear inside Claude Code discovery aliases.
+                p.put("id", uniqueProviderId(name));
                 p.put("headers", new JSONObject());
                 p.put("enabled", true);
                 arr.put(p);
@@ -938,6 +1014,11 @@ public final class Config {
             if (b.has("messagesPath")) p.put("messagesPath", Util.pathWithSlash(b.optString("messagesPath")));
             if (b.has("allowInsecure")) p.put("allowInsecure", b.optBoolean("allowInsecure"));
             if (b.has("enabled")) p.put("enabled", b.optBoolean("enabled"));
+            if (b.has("ccAlias")) {
+                Object v = b.opt("ccAlias");
+                if (v == null || v == JSONObject.NULL) p.remove("ccAlias");
+                else p.put("ccAlias", Boolean.valueOf(String.valueOf(v)));
+            }
             String base = p.optString("baseUrl", "");
             if (!base.isEmpty()) {
                 if (!(base.startsWith("http://") || base.startsWith("https://"))) {
@@ -957,6 +1038,22 @@ public final class Config {
             return Util.isLoopbackHost(new java.net.URI(base).getHost());
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /** Clean, unique provider id derived from the name: "My Prov" -> "my-prov", then "my-prov-2", ... */
+    private String uniqueProviderId(String name) throws JSONException {
+        String base = Util.slug(name);
+        JSONArray arr = root.getJSONArray("providers");
+        String cand = base;
+        for (int n = 2; ; n++) {
+            boolean taken = false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject x = arr.optJSONObject(i);
+                if (x != null && cand.equals(x.optString("id"))) { taken = true; break; }
+            }
+            if (!taken) return cand;
+            cand = base + "-" + n;
         }
     }
 
@@ -1044,7 +1141,9 @@ public final class Config {
                 arr.put(c);
             }
             c.put("name", name);
-            c.put("strategy", "fallback");
+            String strategy = b.optString("strategy", "");
+            if (!"random_fallback".equals(strategy) && !"round_robin".equals(strategy)) strategy = "priority_sequential";
+            c.put("strategy", strategy);
             c.remove("rr");
             c.put("steps", steps);
             dirty = true;
@@ -1089,7 +1188,7 @@ public final class Config {
             if (n.has("streamIdleSec")) s.put("streamIdleSec", Util.numInt(n.opt("streamIdleSec"), 20, 900, 120));
             if (n.has("retries")) s.put("retries", Util.numInt(n.opt("retries"), 0, 5, 1));
             if (n.has("dailyBudgetUsd")) s.put("dailyBudgetUsd", Util.num(n.opt("dailyBudgetUsd"), 0, 100000, 0));
-            for (String k : new String[]{"emulateTools", "stripImages", "stripThink", "corsOpen", "wakeLock"}) {
+            for (String k : new String[]{"emulateTools", "stripImages", "stripThink", "corsOpen", "wakeLock", "ccAliases"}) {
                 if (n.has(k)) s.put(k, n.optBoolean(k));
             }
             if (n.has("safeguardMode")) {
