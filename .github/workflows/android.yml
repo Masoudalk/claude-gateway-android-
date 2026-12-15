@@ -6,6 +6,7 @@ on:
     paths:
       - 'claude-gateway-android-3.1.0-github-ready.zip'
       - '.github/workflows/android.yml'
+      - 'README.md'
   workflow_dispatch:
 
 permissions:
