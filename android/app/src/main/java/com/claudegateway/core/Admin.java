@@ -291,7 +291,21 @@ public final class Admin {
             cfg.markDirty();
             JSONObject r = new JSONObject();
             r.put("model", m);
+            r.put("source", "live");
             ex.sendJson(200, r);
+            return;
+        }
+        if ("/api/test/queue".equals(p)) {
+            try {
+                JSONObject r = gw.testQueue().control(
+                        b.optString("action", "status"),
+                        b.optString("scope", ""),
+                        b.optJSONArray("uids"),
+                        b.optJSONArray("kinds"));
+                ex.sendJson(200, r);
+            } catch (Exception e) {
+                sendApiError(ex, 400, Util.redact(e.getMessage() == null ? "queue error" : e.getMessage()));
+            }
             return;
         }
         if ("/api/settings".equals(p)) {

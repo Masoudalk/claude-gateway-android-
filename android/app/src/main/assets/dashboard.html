@@ -142,7 +142,7 @@ function fmtMs(ms) { return !ms ? "—" : (ms >= 1000 ? (ms / 1000).toFixed(1) +
 function fmtCost(n) { return "$" + (Number(n || 0)).toFixed(4); }
 function mname(m) { return m.alias || m.id; }
 var S = null, TAB = "conn", EDM = null, EDC = null, EDITP = null, PROMPT = null,
-    TESTS = { stop: false, running: false }, OPS_TIMER = null;
+    TC_POLL = null, OPS_TIMER = null;
 var TABS = [
   ["conn", "🔌 الربط"], ["prov", "🌐 المزودون"], ["models", "🧩 النماذج"], ["combo", "🔀 المسارات"],
   ["cc", "🤖 Claude Code"], ["prompt", "📝 البرومبت"], ["test", "🧪 الفحص"], ["log", "📜 السجل"],
@@ -642,7 +642,7 @@ function tModels(m) {
       btn("تمييز المحدد ★", "g sm", function () { bulk("favorite", selectedUids()); }),
       btn("إلغاء تمييز المحدد", "g sm", function () { bulk("unfavorite", selectedUids()); }),
       btn("حذف المحدد", "r sm", function () { if (confirm("حذف النماذج المحددة (" + selectedUids().length + ") نهائياً؟")) bulk("delete", selectedUids()); }),
-      btn("فحص المحدد الشامل", "g sm", function () { runSelectedSuites(); }),
+      btn("فحص المحدد الشامل", "g sm", function () { tcStartWithConfirm("selected", TC_ALL_KINDS, null); }),
       btn("تفعيل الكل", "g sm", function () { bulk("enable"); }),
       btn("تعطيل الكل", "g sm", function () { bulk("disable"); }),
       btn("تفعيل الناجح", "g sm", function () { bulk("enableWorking"); }),
@@ -736,7 +736,7 @@ function renderModelList() {
       h("div", { class: "mut", text: (m.price && (m.price.in || m.price.out)) ? ("السعر: $" + m.price.in + " / $" + m.price.out + " لكل مليون توكن") : "السعر: غير معروف" }),
       h("div", null,
         btn("نص", "g sm", function () { runTest(m.uid, "chat"); }),
-        btn("شامل", "g sm", function () { runTestSuite(m.uid); }),
+        btn("شامل", "g sm", function () { tcStartWithConfirm(null, TC_ALL_KINDS, [m.uid]); }),
         btn("أدوات", "g sm", function () { runTest(m.uid, "tools"); }),
         btn("صورة", "g sm", function () { runTest(m.uid, "vision"); }),
         btn("بث", "g sm", function () { runTest(m.uid, "stream"); }),
@@ -833,50 +833,58 @@ async function bulk(action, uids) {
   if (r.error) return toast(apiErr(r));
   S = r; toast("تم"); draw();
 }
-async function runTestSuite(uid) {
-  if (TESTS.running) return;
-  TESTS.running = true; TESTS.stop = false;
-  var kinds = ["chat", "tools", "vision", "stream"];
-  var summary = [];
-  for (var i = 0; i < kinds.length; i++) {
-    if (TESTS.stop) break;
-    toast("فحص " + kinds[i] + " للنموذج " + uid);
-    var r = await post("/api/test", { uid: uid, kind: kinds[i] });
-    if (r.model) {
-      var idx = S.models.findIndex(function (x) { return x.uid === uid; });
-      if (idx >= 0) S.models[idx] = r.model;
-      var result = r.model.test && r.model.test[kinds[i]];
-      summary.push(kinds[i] + ":" + (result && result.ok ? "OK" : "FAIL"));
-    } else summary.push(kinds[i] + ":ERROR");
-  }
-  TESTS.running = false;
-  toast("نتيجة الفحص: " + summary.join(" | "));
-  draw();
+var TC_ALL_KINDS = ["chat", "tools", "vision", "stream"];
+function tcModelsFor(scope) {
+  if (scope === "enabled") return (S.models || []).filter(function (x) { return x.enabled; });
+  if (scope === "selected") return (S.models || []).filter(function (x) { return VIS.selected[x.uid]; });
+  return (S.models || []).slice();
 }
-async function runSelectedSuites() {
-  var list = selectedUids().filter(function (uid) { var x = byUid(uid); return x && x.kind === "chat"; });
-  if (!list.length) return toast("حدد نموذج محادثة واحداً على الأقل؛ النماذج الصوتية/الترجمة لا يدعم هذا الفحص حالياً.");
-  if (TESTS.running) return;
-  TESTS.running = true; TESTS.stop = false;
-  var kinds = ["chat", "tools", "vision", "stream"];
-  var total = list.length * kinds.length, done = 0, ok = 0, bad = 0;
-  for (var i = 0; i < list.length; i++) {
-    for (var k = 0; k < kinds.length; k++) {
-      if (TESTS.stop) break;
-      toast("فحص " + (++done) + "/" + total + " — " + kinds[k] + " — " + list[i]);
-      var r = await post("/api/test", { uid: list[i], kind: kinds[k] });
-      if (r.model) {
-        var idx = S.models.findIndex(function (x) { return x.uid === list[i]; });
-        if (idx >= 0) S.models[idx] = r.model;
-        var result = r.model.test && r.model.test[kinds[k]];
-        if (result && result.ok) ok++; else bad++;
-      } else bad++;
-    }
-    if (TESTS.stop) break;
+async function tcQueue(action, scope, kinds, uids) {
+  var body = { action: action };
+  if (scope) body.scope = scope;
+  if (kinds) body.kinds = kinds;
+  if (uids) body.uids = uids;
+  var r = await post("/api/test/queue", body);
+  if (r && r.error) { toast(apiErr(r)); return null; }
+  return r;
+}
+function tcStartWithConfirm(scope, kinds, uids) {
+  var list = uids ? uids.map(function (u) { return byUid(u); }).filter(Boolean) : tcModelsFor(scope);
+  if (!list.length) return toast("لا توجد نماذج في هذا النطاق");
+  var est = list.length * kinds.length;
+  if (!confirm("سيُنفَّذ " + est + " طلب فحص حقيقياً إلى المزود (" + list.length + " نماذج × " + kinds.length + " أنواع).\nقد يستهلك ذلك حصة الـAPI أو التكلفة.\nالطابور يتتابع تلقائياً ولا يتوقف بفشل نموذج واحد. متابعة؟")) return;
+  tcQueue("start", scope, kinds, uids).then(function (r) {
+    if (!r) return;
+    toast("بدأ طابور الفحص");
+    load();
+  });
+}
+function tcRenderProgress(box, r) {
+  box.textContent = "";
+  var total = r.total || 0, done = r.done || 0;
+  var pct = total ? Math.round(done * 100 / total) : 0;
+  var stMap = { running: ["قيد التشغيل", "ok"], stopped: ["موقوف", "wn"], done: ["اكتمل", "ok"], error: ["خطأ", "no"], idle: ["خامل", ""] };
+  var sb = stMap[r.state] || stMap.idle;
+  box.appendChild(h("div", { class: "row" },
+    badge(sb[0], sb[1]),
+    h("b", { text: done + "/" + total }),
+    h("span", { class: "mut", text: "نجح: " + (r.passed || 0) + " | فشل: " + (r.failed || 0) + " | تخطي: " + (r.skipped || 0) })));
+  box.appendChild(h("div", { style: "background:#333;border-radius:6px;height:10px;overflow:hidden" },
+    h("div", { style: "background:#4a9;border-radius:6px;height:10px;width:" + pct + "%" })));
+  if (r.current) {
+    var cm = byUid(r.current);
+    box.appendChild(h("div", { class: "mut", text: "الجاري الآن: " + (cm ? mname(cm) + " [" + provName(cm.provider) + "]" : r.current) + (r.currentKind ? (" — " + r.currentKind) : "") }));
   }
-  TESTS.running = false;
-  toast("انتهى الفحص: نجاح " + ok + " | فشل " + bad);
-  draw();
+  if (r.state === "error" && r.error) box.appendChild(h("div", { class: "er", text: String(r.error).slice(0, 160) }));
+}
+function tcPoll(box) {
+  if (TC_POLL) clearInterval(TC_POLL);
+  TC_POLL = setInterval(async function () {
+    var r = await tcQueue("status");
+    if (!r) { clearInterval(TC_POLL); TC_POLL = null; return; }
+    tcRenderProgress(box, r);
+    if (r.state !== "running") { clearInterval(TC_POLL); TC_POLL = null; load(); }
+  }, 2000);
 }
 
 async function runTest(uid, kind) {
@@ -895,33 +903,57 @@ async function runTest(uid, kind) {
 }
 
 /* ---------------- 4) المسارات ---------------- */
+function comboStrategyLabel(s) {
+  return s === "random_fallback" ? "أساسي ثابت ثم احتياطي عشوائي" : s === "round_robin" ? "توزيع دوري" : "ترتيب يدوي صارم";
+}
+function comboEffectiveNote(c) {
+  if (c.strategy === "random_fallback") return "الترتيب الفعلي عند التنفيذ: النموذج الأساسي (1) أولاً، ثم الاحتياطية بترتيب عشوائي بدون تكرار داخل الطلب الواحد.";
+  if (c.strategy === "round_robin") return "الترتيب الفعلي عند التنفيذ: يبدأ كل طلب من النموذج التالي في الدورة (المؤشر في الذاكرة؛ الترتيب المحفوظ لا يتغير بعد إعادة التشغيل).";
+  return "الترتيب الفعلي عند التنفيذ: مطابق للترتيب المعروض بالضبط — ينتقل إلى التالي فقط عند فشل السابق.";
+}
 function tCombo(m) {
   (S.combos || []).forEach(function (c) {
     var names = (c.steps || []).map(function (u) { var x = byUid(u); return x ? mname(x) : u; });
     m.appendChild(h("div", { class: "card tight" },
-      h("div", { class: "row" }, h("b", { text: "🔀 " + c.name }), badge(c.strategy === "round" ? "توزيع دوري" : "تبديل عند الفشل", "wn")),
-      h("div", { class: "steps mut" }, names.map(function (n, i) { return h("div", { text: (i + 1) + ". " + n }); })),
+      h("div", { class: "row" }, h("b", { text: "🔀 " + c.name }), badge(comboStrategyLabel(c.strategy), "wn")),
+      h("div", { class: "steps mut" }, names.map(function (n, i) { return h("div", { text: (i + 1) + ". " + n + (i === 0 ? " (أساسي)" : " (احتياطي)") }); })),
+      h("div", { class: "mut", text: comboEffectiveNote(c) }),
       h("div", null,
         btn("تعديل", "g", function () { EDC = c; draw(); }),
         btn("حذف", "r", async function () {
           if (!confirm("حذف المسار " + c.name + "؟")) return;
           var r = await post("/api/combo/delete", { id: c.id });
           if (r.error) return toast(apiErr(r));
-          S = r; EDC = null; draw();
+          S = r; EDC = null; toast("تم الحذف"); draw();
         }))
     ));
   });
-  if (!(S.combos || []).length) m.appendChild(h("div", { class: "card mut", text: "لا يوجد مسار. المسار يجرب عدة نماذج بالترتيب عند الفشل." }));
+  if (!(S.combos || []).length) m.appendChild(h("div", { class: "card mut", text: "لا يوجد مسار. المسار يتيح عدة نماذج مع استراتيجية تبديل عند الفشل." }));
   m.appendChild(comboForm());
 }
 function comboForm() {
-  var e = EDC || { name: "", strategy: "fallback", steps: [] };
+  var e = EDC || { name: "", strategy: "priority_sequential", steps: [] };
   var name = h("input", { value: e.name || "", placeholder: "مثال: قوي ثم احتياطي ثم خفيف" });
+  var strat = h("select", null, [
+    ["priority_sequential", "priority_sequential — الترتيب اليدوي صارم (1 ثم 2 ثم 3)"],
+    ["random_fallback", "random_fallback — النموذج الأساسي أولاً ثم الاحتياطي بترتيب عشوائي"],
+    ["round_robin", "round_robin — توزيع دوري: يبدأ كل طلب من نموذج مختلف"]
+  ].map(function (x) { return h("option", { value: x[0], selected: (e.strategy || "priority_sequential") === x[0] }, x[1]); }));
   var ordered = (e.steps || []).filter(function (uid) { return !!byUid(uid); });
   var addSelect = h("select", null, (S.models || []).filter(function (x) {
     return x.kind === "chat" && ordered.indexOf(x.uid) < 0;
   }).map(function (x) { return h("option", { value: x.uid }, mname(x) + " — " + provName(x.provider)); }));
   var orderBox = h("div");
+  var noteBox = h("div", { class: "mut" });
+  function currentStrategy() { return strat.value || "priority_sequential"; }
+  function refreshNote() { noteBox.textContent = comboEffectiveNote({ strategy: currentStrategy() }); }
+  async function persist() {
+    // Auto-save every edit of an existing route; a brand-new route is saved by the button below.
+    if (!EDC || !ordered.length) return;
+    var r = await post("/api/combo", { id: EDC.id, name: name.value.trim() || EDC.name, strategy: currentStrategy(), steps: ordered.slice() });
+    if (r.error) return toast("خطأ حفظ: " + String(r.error).slice(0, 120));
+    toast("حُفظ التعديل");
+  }
   function renderOrder() {
     orderBox.textContent = "";
     if (!ordered.length) orderBox.appendChild(h("div", { class: "mut", text: "لم تضف نماذج إلى المسار بعد." }));
@@ -929,29 +961,31 @@ function comboForm() {
       var x = byUid(uid);
       orderBox.appendChild(h("div", { class: "det row" },
         h("b", { text: (i + 1) + ". " + (x ? mname(x) : uid) }),
-        h("span", { class: "mut", text: x ? provName(x.provider) : "" }),
+        h("span", { class: "mut", text: (x ? provName(x.provider) : "") + (i === 0 ? " — أساسي" : "") }),
         h("div", null,
-          btn("↑", "g sm", function () { if (i > 0) { var t = ordered[i - 1]; ordered[i - 1] = ordered[i]; ordered[i] = t; renderOrder(); } }),
-          btn("↓", "g sm", function () { if (i < ordered.length - 1) { var t = ordered[i + 1]; ordered[i + 1] = ordered[i]; ordered[i] = t; renderOrder(); } }),
-          btn("إزالة", "r sm", function () { ordered.splice(i, 1); renderOrder(); }))));
+          btn("↑", "g sm", function () { if (i > 0) { var t = ordered[i - 1]; ordered[i - 1] = ordered[i]; ordered[i] = t; renderOrder(); persist(); } }),
+          btn("↓", "g sm", function () { if (i < ordered.length - 1) { var t = ordered[i + 1]; ordered[i + 1] = ordered[i]; ordered[i] = t; renderOrder(); persist(); } }),
+          btn("إزالة", "r sm", function () { ordered.splice(i, 1); renderOrder(); persist(); }))));
     });
     Array.from(addSelect.options).forEach(function (o) { o.disabled = ordered.indexOf(o.value) >= 0; });
+    refreshNote();
   }
+  strat.onchange = refreshNote;
   renderOrder();
   return h("div", { class: "card" },
     h("h2", { text: EDC ? "تعديل المسار" : "إضافة مسار" }),
     field("اسم المسار", name),
-    h("p", { class: "sec", text: "يتم استخدام النماذج بالترتيب اليدوي. لا يوجد تدوير عشوائي أو round-robin؛ ينتقل إلى التالي فقط عند فشل السابق." }),
-    h("h3", { text: "ترتيب الأولوية: 1 ثم 2 ثم 3…" }), orderBox,
+    field("الاستراتيجية", strat),
+    noteBox,
+    h("h3", { text: "النماذج (1 = الأساسي)" }), orderBox,
     h("div", { class: "row" }, addSelect, btn("إضافة إلى الترتيب", "g", function () {
       var uid = addSelect.value;
-      if (uid && ordered.indexOf(uid) < 0) ordered.push(uid);
-      renderOrder();
+      if (uid && ordered.indexOf(uid) < 0) { ordered.push(uid); renderOrder(); persist(); }
     })),
     h("div", null,
       btn(EDC ? "حفظ التعديل" : "إضافة المسار", "", async function () {
         if (!ordered.length) return toast("أضف نموذجاً واحداً على الأقل");
-        var body = { name: name.value.trim(), strategy: "fallback", steps: ordered.slice() };
+        var body = { name: name.value.trim(), strategy: currentStrategy(), steps: ordered.slice() };
         if (EDC) body.id = EDC.id;
         var r = await post("/api/combo", body);
         if (r.error) return toast("خطأ: " + String(r.error).slice(0, 160));
@@ -1026,104 +1060,120 @@ function readPromptDom() {
 }
 
 /* ---------------- 6) الفحص ---------------- */
-function tTest(m) {
+async function tTest(m) {
+  if (TC_POLL) { clearInterval(TC_POLL); TC_POLL = null; }
+  var st = await tcQueue("status");
+
+  var scopeSel = h("select", null, [
+    ["enabled", "النماذج المفعّلة فقط"],
+    ["all", "كل النماذج المكتشفة (مفعّلة ومعطّلة ومخفية)"],
+    ["selected", "النماذج المحددة يدوياً (تبويب النماذج)"]
+  ].map(function (x) { return h("option", { value: x[0] }, x[1]); }));
+  var kindBoxes = {};
+  TC_ALL_KINDS.forEach(function (k) { kindBoxes[k] = h("input", { type: "checkbox", checked: true }); });
+  var prog = h("div", { id: "tc-prog" });
+
+  m.appendChild(h("div", { class: "card" },
+    h("h2", { text: "مركز الاختبار — نتائج حية من المزود الحقيقي" }),
+    h("p", { class: "sec", text: "كل الفحوصات هنا تستدعي المزود فعلياً بالمفاتيح المحفوظة في التطبيق (ليست محاكاة؛ اختبارات CI تستخدم خوادم وهمية ولا تلمس مفاتيحك). الطابور يتتابع لتجنب ضغط الـAPI، وينجو من إغلاق الصفحة أو التطبيق، ويمكن إيقافه واستكماله. كل فشل يُصنَّف: قدرة غير مدعومة / مصادقة / حد طلبات / مهلة / شبكة / خطأ مزود / استجابة غير صالحة — ولا يُصنَّف فشل شبكة أو حد على أنه عدم دعم للقدرة." }),
+    h("div", { class: "grid" }, field("نطاق الفحص", scopeSel)),
+    h("div", { class: "row" },
+      TC_ALL_KINDS.map(function (k) {
+        return h("label", { class: "chk" }, kindBoxes[k], h("span", { text: { chat: "نص", tools: "أدوات", vision: "صورة", stream: "بث" }[k] }));
+      })),
+    h("div", null,
+      btn("تشغيل الفحص", "", function () {
+        var kinds = TC_ALL_KINDS.filter(function (k) { return kindBoxes[k].checked; });
+        if (!kinds.length) return toast("اختر نوع فحص واحد على الأقل");
+        tcStartWithConfirm(scopeSel.value, kinds, null);
+      }),
+      btn("نص فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["chat"], null); }),
+      btn("أدوات فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["tools"], null); }),
+      btn("صور فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["vision"], null); }),
+      btn("بث فقط للجميع", "g sm", function () { tcStartWithConfirm(scopeSel.value, ["stream"], null); }),
+      btn("إيقاف", "r sm", async function () { await tcQueue("stop"); toast("سيتوقف الطابور بعد الفحص الجاري"); load(); }),
+      btn("استئناف", "g sm", async function () { var r = await tcQueue("resume"); if (r) { toast("استُؤنف الطابور"); load(); } }),
+      btn("اختبار اتصال المزودين", "g", tcTestProviders),
+      btn("تحديث", "g sm", load))
+  ));
+
+  m.appendChild(h("div", { class: "card" }, h("h2", { text: "التقدم" }), prog));
+  if (st) {
+    tcRenderProgress(prog, st);
+    if (st.state === "running") tcPoll(prog);
+  }
+
   var uid = h("select", null, (S.models || []).filter(function (x) { return x.kind === "chat"; }).map(function (x) {
     return h("option", { value: x.uid }, mname(x) + " [" + provName(x.provider) + "]");
   }));
-  var progress = h("div", { id: "test-progress", class: "mut" });
   m.appendChild(h("div", { class: "card" },
-    h("h2", { text: "فحص القدرات" }),
-    h("p", { class: "sec", text: "الفحص يستدعي المزود فعلياً. النجاح يثبت القدرة، والفشل قد يكون مؤقتاً. unknown تعني غير مختبرة وليست نفياً." }),
+    h("h2", { text: "فحص فردي سريع" }),
     field("النموذج", uid),
     h("div", null,
       btn("فحص نص", "", function () { runTest(uid.value, "chat"); }),
       btn("فحص أدوات", "g", function () { runTest(uid.value, "tools"); }),
       btn("فحص صورة", "g", function () { runTest(uid.value, "vision"); }),
-      btn("فحص بث", "g", function () { runTest(uid.value, "stream"); })),
-    h("hr", { class: "hr" }),
-    h("div", { class: "row" },
-      btn(TESTS.running ? "إيقاف" : "فحص نصي لكل المفعلة", TESTS.running ? "r" : "g", async function () {
-        if (TESTS.running) { TESTS.stop = true; return; }
-        TESTS.running = true; TESTS.stop = false; draw();
-        var list = (S.models || []).filter(function (x) { return x.enabled && x.kind === "chat"; });
-        var ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          if (TESTS.stop) break;
-          var progressNode = $("test-progress");
-          if (progressNode) progressNode.textContent = "(" + (i + 1) + "/" + list.length + ") " + mname(list[i]);
-          var r = await post("/api/test", { uid: list[i].uid, kind: "chat" });
-          if (r.model) {
-            var idx = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
-            if (idx >= 0) S.models[idx] = r.model;
-            if (r.model.test && r.model.test.chat && r.model.test.chat.ok) ok++; else bad++;
-          } else bad++;
-        }
-        TESTS.running = false;
-        var progressNode = $("test-progress");
-        if (progressNode) progressNode.textContent = "انتهى: نجح " + ok + " | فشل " + bad;
-        toast("انتهى الفحص");
-        draw();
-      }),
-      btn("فحص شامل لكل المفعلة", "", async function () {
-        if (TESTS.running) { TESTS.stop = true; return; }
-        TESTS.running = true; TESTS.stop = false; draw();
-        var list = (S.models || []).filter(function (x) { return x.enabled && x.kind === "chat"; });
-        var kinds = ["chat", "tools", "vision", "stream"], total = list.length * kinds.length, done = 0, ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          for (var k = 0; k < kinds.length; k++) {
-            if (TESTS.stop) break;
-            var progressNode = $("test-progress");
-            if (progressNode) progressNode.textContent = "(" + (++done) + "/" + total + ") " + mname(list[i]) + " — " + kinds[k];
-            try {
-              var rr = await post("/api/test", { uid: list[i].uid, kind: kinds[k] });
-              if (rr.model) {
-                var ix = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
-                if (ix >= 0) S.models[ix] = rr.model;
-                var tr = rr.model.test && rr.model.test[kinds[k]];
-                if (tr && tr.ok) ok++; else bad++;
-              } else bad++;
-            } catch (e) { bad++; }
-          }
-          if (TESTS.stop) break;
-        }
-        TESTS.running = false;
-        draw();
-        var progressNode = $("test-progress");
-        if (progressNode) progressNode.textContent = "اكتمل: نجاح " + ok + " | فشل " + bad;
-      }),
-      btn("فحص اتصال المزودين", "g", async function () {
-        var list = S.providers || [];
-        var ok = 0, bad = 0;
-        for (var i = 0; i < list.length; i++) {
-          var pn = $("test-progress");
-          if (pn) pn.textContent = "مزود (" + (i + 1) + "/" + list.length + ") " + list[i].name;
-          try {
-            var rr = await post("/api/provider/test", { id: list[i].id });
-            if (rr.ok) ok++; else bad++;
-          } catch (e) { bad++; }
-        }
-        var end = $("test-progress");
-        if (end) end.textContent = "المزودون: نجح " + ok + " | فشل " + bad;
-        await load();
-      }),
-      btn("تحديث", "g", load)),
-    progress
+      btn("فحص بث", "g", function () { runTest(uid.value, "stream"); }),
+      btn("فحص شامل للنموذج", "g", function () { tcStartWithConfirm(null, TC_ALL_KINDS, [uid.value]); }))
   ));
+
+  var kindLabel = { unsupported: "غير مدعوم", auth: "مصادقة", rate_limit: "حد طلبات", timeout: "مهلة", connection: "شبكة", server: "مزود", context: "سياق", not_found: "غير موجود", invalid_request: "طلب غير صالح", budget: "ميزانية" };
+  var cell = function (t, k) {
+    var z = t ? t[k] : null;
+    if (!z) return h("td", { class: "mut", text: "—" });
+    if (z.ok) return h("td", null, badge("نجح " + fmtMs(z.ms), "ok"));
+    var lab = kindLabel[z.kind] || "فشل";
+    return h("td", null, badge(lab + (z.status ? " (" + z.status + ")" : ""), z.kind === "unsupported" ? "wn" : "no"),
+      z.error ? h("div", { class: "mut", style: "max-width:220px", text: String(z.error).slice(0, 70), dir: "ltr" }) : null);
+  };
+  var exportBox = null;
+  function tcExport() {
+    var rows = (S.models || []).map(function (x) {
+      var t = x.test || {};
+      function pick(k) {
+        var z = t[k];
+        return z ? { ok: !!z.ok, kind: z.kind || "", status: z.status || 0, ms: z.ms || 0, at: z.at || 0, error: String(z.error || "").slice(0, 200) } : null;
+      }
+      return { model: x.id, alias: x.alias || "", provider: provName(x.provider), enabled: !!x.enabled, hidden: !!x.hidden, source: "live-provider", text: pick("chat"), tools: pick("tools"), vision: pick("vision"), stream: pick("stream") };
+    }).filter(function (r) { return r.text || r.tools || r.vision || r.stream; });
+    return JSON.stringify({ exportedAt: new Date().toISOString(), source: "live-provider", results: rows }, null, 1);
+  }
   m.appendChild(h("div", { class: "card" },
-    h("h2", { text: "نتائج الفحص" }),
+    h("h2", { text: "نتائج الفحص (حية من المزود)" }),
     h("div", { class: "tblwrap" }, h("table", null,
-      h("thead", null, h("tr", null, ["النموذج", "نص", "أدوات", "صورة", "بث", "آخر فحص"].map(function (x) { return h("th", { text: x }); }))),
+      h("thead", null, h("tr", null, ["النموذج", "المزود", "نص", "أدوات", "صورة", "بث", "آخر فحص"].map(function (x) { return h("th", { text: x }); }))),
       h("tbody", null, (S.models || []).filter(function (x) { return x.test && Object.keys(x.test).length; }).map(function (x) {
         var t = x.test || {};
-        var cell = function (k) {
-          var z = t[k];
-          if (!z) return h("td", { class: "mut", text: "—" });
-          return h("td", null, badge(z.ok ? "نجح " + fmtMs(z.ms) : "فشل", z.ok ? "ok" : "no"));
-        };
-        return h("tr", null, h("td", { text: mname(x) }), cell("chat"), cell("tools"), cell("vision"), cell("stream"),
-          h("td", { class: "mut", text: t.at ? new Date(t.at).toLocaleString("ar") : "—" }));
-      }))))
+        var authBad = t.chat && t.chat.ok === false && t.chat.kind === "auth";
+        return h("tr", null, h("td", { text: mname(x) }), h("td", { class: "mut", text: provName(x.provider) }),
+          cell(t, "chat"), cell(t, "tools"), cell(t, "vision"), cell(t, "stream"),
+          h("td", null, authBad ? badge("مصادقة فاشلة", "no") : null,
+            h("div", { class: "mut", text: t.at ? new Date(t.at).toLocaleString("ar") : "—" })));
+      })))),
+    h("div", { class: "row" },
+      btn("تصدير النتائج (JSON)", "g", function () {
+        if (exportBox) { exportBox.textContent = ""; exportBox = null; return; }
+        exportBox = h("pre", { text: tcExport(), dir: "ltr", style: "max-height:300px;overflow:auto" });
+        m.appendChild(exportBox);
+        copy(tcExport());
+      }),
+      h("small", { class: "mut", text: "يُنسخ التصدير إلى الحافظة ويظهر هنا. يشمل مصدر كل نتيجة (live-provider) وزمن الفحص والخطأ المصنَّف." }))
   ));
+}
+async function tcTestProviders() {
+  var list = S.providers || [];
+  if (!list.length) return toast("لا يوجد مزودون");
+  var pn = $("tc-prog");
+  var ok = 0, bad = 0;
+  for (var i = 0; i < list.length; i++) {
+    if (pn) pn.textContent = "مزود (" + (i + 1) + "/" + list.length + ") " + list[i].name;
+    try {
+      var rr = await post("/api/provider/test", { id: list[i].id });
+      if (rr.ok) ok++; else bad++;
+    } catch (e) { bad++; }
+  }
+  toast("المزودون: نجح " + ok + " | فشل " + bad);
+  await load();
 }
 
 /* ---------------- 7) السجل ---------------- */

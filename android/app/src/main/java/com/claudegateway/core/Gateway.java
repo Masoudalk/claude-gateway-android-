@@ -107,6 +107,7 @@ public final class Gateway {
     private final ScheduledExecutorService scheduler;
     private final java.util.concurrent.ExecutorService syncPool;
     private final ScheduledExecutorService syncScheduler;
+    private final TestQueue queue;
 
     public Gateway(Config cfg, LogBook log) {
         this.cfg = cfg;
@@ -142,9 +143,29 @@ public final class Gateway {
                 periodicSync();
             }
         }, 5, 5, TimeUnit.MINUTES);
+        this.queue = new TestQueue(cfg, new TestQueue.Runner() {
+            @Override
+            public JSONObject run(JSONObject model, String kind) throws Exception {
+                // runTest returns the mutated model; the queue needs this run's result object.
+                runTest(model, kind);
+                JSONObject t = model.optJSONObject("test");
+                JSONObject r = t == null ? null : t.optJSONObject(kind);
+                if (r == null) {
+                    r = new JSONObject();
+                    r.put("ok", false);
+                    r.put("error", "no result recorded");
+                }
+                return r;
+            }
+        });
+    }
+
+    public TestQueue testQueue() {
+        return queue;
     }
 
     public void close() {
+        queue.shutdown();
         scheduler.shutdownNow();
         syncScheduler.shutdownNow();
         syncPool.shutdownNow();
@@ -1905,6 +1926,10 @@ public final class Gateway {
         } finally {
             if (call != null) call.release();
         }
+        // Classify every failure so the results table can tell capability gaps from
+        // auth/rate/timeout/network/server problems (spec section 5.5).
+        res.put("kind", res.optBoolean("ok", false) ? "" : Util.errorKind(res.optInt("status", 0), res.optString("error", "")));
+        res.put("source", "live");
         res.put("at", System.currentTimeMillis());
         JSONObject test = m.optJSONObject("test");
         if (test == null) { test = new JSONObject(); m.put("test", test); }

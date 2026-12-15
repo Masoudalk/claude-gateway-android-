@@ -24,6 +24,8 @@ public final class GatewayApp implements Admin.Status {
         this.log = log;
         this.gw = new Gateway(cfg, log);
         this.admin = new Admin(cfg, gw, log, dashboard, this);
+        // An interrupted Test Center run continues after a restart (spec: resume incomplete tests).
+        this.gw.testQueue().resumeIfInterrupted();
         this.server = new GatewayServer(new GatewayServer.Handler() {
             @Override
             public void handle(HttpRequest req, Exchange ex) throws Exception {

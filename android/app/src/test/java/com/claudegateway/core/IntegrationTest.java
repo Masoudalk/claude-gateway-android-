@@ -843,6 +843,101 @@ public class IntegrationTest {
         assertFalse(r.body.contains("apiKeyEnc"));
     }
 
+    // ---------------------------------------------------- Claude Code tool protocol (spec section 5.3)
+
+    private static final String TOOLS_BODY = "{\"model\":\"mock-1\",\"max_tokens\":64,\"messages\":["
+            + "{\"role\":\"user\",\"content\":\"What is the weather in Tripoli?\"}],"
+            + "\"tools\":[{\"name\":\"get_weather\",\"description\":\"Get weather for a city\","
+            + "\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}]}";
+
+    private static JSONObject firstUse(JSONObject msg) throws Exception {
+        JSONArray content = msg.getJSONArray("content");
+        for (int i = 0; i < content.length(); i++) {
+            JSONObject c = content.getJSONObject(i);
+            if ("tool_use".equals(c.optString("type"))) return c;
+        }
+        return null;
+    }
+
+    @Test
+    public void claudeCodeToolProtocolRoundTripsThroughTheGateway() throws Exception {
+        // Leg 1: Anthropic request with tools -> Anthropic tool_use + stop_reason tool_use.
+        Resp r = call("POST", "/v1/messages", TOOLS_BODY);
+        assertEquals(200, r.status);
+        JSONObject msg = new JSONObject(r.body);
+        assertEquals("tool_use", msg.optString("stop_reason"));
+        JSONObject tu = firstUse(msg);
+        assertNotNull("gateway must return a tool_use block", tu);
+        assertEquals("get_weather", tu.optString("name"));
+        assertEquals("call_1", tu.optString("id"));
+        assertEquals("Tripoli", tu.getJSONObject("input").optString("city"));
+
+        // Leg 2: the client sends tool_result; the gateway must forward it as an OpenAI tool message.
+        String followUp = "{\"model\":\"mock-1\",\"max_tokens\":64,\"messages\":["
+                + "{\"role\":\"user\",\"content\":\"What is the weather in Tripoli?\"},"
+                + "{\"role\":\"assistant\",\"content\":" + msg.getJSONArray("content").toString() + "},"
+                + "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\","
+                + "\"content\":\"sunny 25C\"}]}]}";
+        Resp r2 = call("POST", "/v1/messages", followUp);
+        assertEquals(200, r2.status);
+        String upBody = lastUpstreamBody.get();
+        assertTrue("tool_call_id must reach the provider: " + upBody, upBody.contains("\"tool_call_id\":\"call_1\""));
+        assertTrue("tool result content must reach the provider: " + upBody, upBody.contains("sunny 25C"));
+        JSONObject msg2 = new JSONObject(r2.body);
+        assertEquals("end_turn", msg2.optString("stop_reason"));
+        assertTrue(msg2.getJSONArray("content").getJSONObject(0).optString("text").contains("sunny"));
+    }
+
+    @Test
+    public void emulatedToolModeProducesToolUseFromTextProtocol() throws Exception {
+        String uid = cfg.settings().optString("defaultModel");
+        cfg.updateModel(uid, new JSONObject().put("toolMode", "emulate"));
+        String inner = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tripoli\"}}</tool_call>";
+        String content = inner.replace("\\", "\\\\").replace("\"", "\\\"");
+        forced.add("200 {\"id\":\"c1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,"
+                + "\"message\":{\"role\":\"assistant\",\"content\":\"Let me check. " + content + "\"},"
+                + "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":5}}");
+        Resp r = call("POST", "/v1/messages", TOOLS_BODY);
+        assertEquals(200, r.status);
+        JSONObject msg = new JSONObject(r.body);
+        assertEquals("tool_use", msg.optString("stop_reason"));
+        JSONObject tu = firstUse(msg);
+        assertNotNull("emulated text must be extracted into tool_use", tu);
+        assertEquals("get_weather", tu.optString("name"));
+        assertEquals("Tripoli", tu.getJSONObject("input").optString("city"));
+        // Emulation must not send OpenAI tools to the provider.
+        assertFalse("emulated mode must not send tools upstream",
+                new JSONObject(lastUpstreamBody.get()).has("tools"));
+    }
+
+    @Test
+    public void testQueueEndpointRunsRealRequestsAgainstUpstream() throws Exception {
+        addEnabledModel("mock-2");
+        Resp start = call("POST", "/api/test/queue", new JSONObject()
+                .put("action", "start").put("scope", "enabled")
+                .put("kinds", new org.json.JSONArray().put("chat")).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, start.status);
+        assertEquals("running", new JSONObject(start.body).optString("state"));
+        JSONObject st = null;
+        long deadline = System.currentTimeMillis() + 20000;
+        while (System.currentTimeMillis() < deadline) {
+            Resp s = call("POST", "/api/test/queue", new JSONObject().put("action", "status").toString(),
+                    "x-admin-token", cfg.adminToken());
+            assertEquals(200, s.status);
+            st = new JSONObject(s.body);
+            if (!"running".equals(st.optString("state"))) break;
+            Thread.sleep(100);
+        }
+        assertNotNull(st);
+        assertEquals("done", st.optString("state"));
+        assertEquals(2, st.optInt("total"));
+        assertEquals(2, st.optInt("passed"));
+        assertEquals(0, st.optInt("failed"));
+        assertEquals("live", st.optString("source"));
+        assertEquals(2, upstreamCalls.get());
+    }
+
     @Test
     public void periodicSyncRespectsInterval() throws Exception {
         app.gateway().periodicSync(); // interval 0 = off

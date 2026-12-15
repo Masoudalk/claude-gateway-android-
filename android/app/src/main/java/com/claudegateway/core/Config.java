@@ -560,6 +560,22 @@ public final class Config {
         if (dirty) save();
     }
 
+    /** Test Center queue state (runtime, persisted with the config, never exported). */
+    public JSONObject testState() throws JSONException {
+        synchronized (lock) {
+            JSONObject st = root.optJSONObject("testState");
+            return st == null ? new JSONObject() : new JSONObject(st.toString());
+        }
+    }
+
+    public void setTestState(JSONObject st) throws JSONException {
+        synchronized (lock) {
+            root.put("testState", st == null ? new JSONObject() : new JSONObject(st.toString()));
+            dirty = true;
+            saveLocked();
+        }
+    }
+
     public boolean isDirty() {
         return dirty;
     }
