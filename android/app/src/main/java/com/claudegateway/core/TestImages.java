@@ -5,11 +5,33 @@ import java.util.Base64;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 
-/** Deterministic 64x64 red PNG used by the vision capability test. */
+/** Deterministic 64x64 PNG images used by the vision capability test. */
 public final class TestImages {
     private TestImages() {}
 
     public static final String RED_PNG = makePng(64, 64, 220, 30, 30);
+
+    /** One image plus the words that count as a correct answer. */
+    public static final class ColorImage {
+        public final String png;
+        public final String expected;
+
+        ColorImage(String png, String expected) {
+            this.png = png;
+            this.expected = expected;
+        }
+    }
+
+    /**
+     * A random solid color each run, so a model that never looked at the image cannot pass by
+     * guessing the single hard-coded color.
+     */
+    public static ColorImage randomColorImage() {
+        int c = new java.util.Random().nextInt(3);
+        if (c == 1) return new ColorImage(makePng(64, 64, 30, 200, 60), "green|أخضر|vert|verde");
+        if (c == 2) return new ColorImage(makePng(64, 64, 40, 70, 220), "blue|أزرق|bleu|azul");
+        return new ColorImage(RED_PNG, "red|أحمر|rouge|rojo");
+    }
 
     private static String makePng(int w, int h, int r, int g, int b) {
         try {

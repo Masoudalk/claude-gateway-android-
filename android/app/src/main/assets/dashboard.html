@@ -986,13 +986,15 @@ function tTest(m) {
             if (TESTS.stop) break;
             var progressNode = $("test-progress");
             if (progressNode) progressNode.textContent = "(" + (++done) + "/" + total + ") " + mname(list[i]) + " — " + kinds[k];
-            var rr = await post("/api/test", { uid: list[i].uid, kind: kinds[k] });
-            if (rr.model) {
-              var ix = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
-              if (ix >= 0) S.models[ix] = rr.model;
-              var tr = rr.model.test && rr.model.test[kinds[k]];
-              if (tr && tr.ok) ok++; else bad++;
-            } else bad++;
+            try {
+              var rr = await post("/api/test", { uid: list[i].uid, kind: kinds[k] });
+              if (rr.model) {
+                var ix = S.models.findIndex(function (x) { return x.uid === list[i].uid; });
+                if (ix >= 0) S.models[ix] = rr.model;
+                var tr = rr.model.test && rr.model.test[kinds[k]];
+                if (tr && tr.ok) ok++; else bad++;
+              } else bad++;
+            } catch (e) { bad++; }
           }
           if (TESTS.stop) break;
         }
@@ -1000,6 +1002,21 @@ function tTest(m) {
         draw();
         var progressNode = $("test-progress");
         if (progressNode) progressNode.textContent = "اكتمل: نجاح " + ok + " | فشل " + bad;
+      }),
+      btn("فحص اتصال المزودين", "g", async function () {
+        var list = S.providers || [];
+        var ok = 0, bad = 0;
+        for (var i = 0; i < list.length; i++) {
+          var pn = $("test-progress");
+          if (pn) pn.textContent = "مزود (" + (i + 1) + "/" + list.length + ") " + list[i].name;
+          try {
+            var rr = await post("/api/provider/test", { id: list[i].id });
+            if (rr.ok) ok++; else bad++;
+          } catch (e) { bad++; }
+        }
+        var end = $("test-progress");
+        if (end) end.textContent = "المزودون: نجح " + ok + " | فشل " + bad;
+        await load();
       }),
       btn("تحديث", "g", load)),
     progress

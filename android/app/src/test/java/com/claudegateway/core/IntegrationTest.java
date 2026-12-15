@@ -164,7 +164,21 @@ public class IntegrationTest {
 
             String type;
             String text;
-            if (body.contains("\"stream\":true")) {
+            if (body.contains("\"tool_call_id\"") || body.contains("\"role\":\"tool\"")) {
+                // Second leg of the tool cycle: the gateway must send the result back.
+                type = "application/json";
+                text = "{\"id\":\"c2\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,"
+                        + "\"message\":{\"role\":\"assistant\",\"content\":\"It is sunny in Tripoli.\"},"
+                        + "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":6}}";
+            } else if (body.contains("get_weather") && body.contains("\"tools\"")) {
+                // First leg: the model asks for the tool.
+                type = "application/json";
+                text = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,"
+                        + "\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\","
+                        + "\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                        + "\"arguments\":\"{\\\"city\\\":\\\"Tripoli\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],"
+                        + "\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":8}}";
+            } else if (body.contains("\"stream\":true")) {
                 type = "text/event-stream";
                 text = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":"
                         + "[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"po\"}}]}\n\n"
@@ -329,6 +343,29 @@ public class IntegrationTest {
         assertTrue(j.optBoolean("ok"));
         JSONObject prov = cfg.provider(pid);
         assertTrue(prov.getJSONObject("lastTest").optBoolean("ok"));
+    }
+
+    @Test
+    public void toolsTestRunsAFullToolCallCycle() throws Exception {
+        JSONObject req = new JSONObject().put("uid", cfg.settings().optString("defaultModel")).put("kind", "tools");
+        Resp r = call("POST", "/api/test", req.toString(), "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject model = new JSONObject(r.body).getJSONObject("model");
+        JSONObject tools = model.getJSONObject("test").getJSONObject("tools");
+        assertTrue(tools.toString(), tools.optBoolean("ok"));
+        assertTrue(tools.getJSONObject("cycle").optBoolean("ok"));
+        assertEquals("get_weather", tools.optString("tool"));
+        assertEquals("yes", model.getJSONObject("caps").optString("tools"));
+    }
+
+    @Test
+    public void streamTestCountsIncrementalEvents() throws Exception {
+        JSONObject req = new JSONObject().put("uid", cfg.settings().optString("defaultModel")).put("kind", "stream");
+        Resp r = call("POST", "/api/test", req.toString(), "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject stream = new JSONObject(r.body).getJSONObject("model").getJSONObject("test").getJSONObject("stream");
+        assertTrue(stream.optBoolean("ok"));
+        assertTrue(stream.optInt("events") >= 2);
     }
 
     @Test

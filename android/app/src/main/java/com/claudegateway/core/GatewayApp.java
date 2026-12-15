@@ -107,6 +107,7 @@ public final class GatewayApp implements Admin.Status {
         }
         if (p.startsWith("/v1/")) {
             if (!authOk(req)) {
+                log.add("gateway", 401, 0, "invalid or missing access key from client");
                 ex.sendJson(401, Util.errObj("invalid access key", "authentication_error"), v1Headers());
                 return;
             }

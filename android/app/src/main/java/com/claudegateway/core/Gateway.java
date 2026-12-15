@@ -275,6 +275,7 @@ public final class Gateway {
         try {
             body = req.json();
         } catch (Exception e) {
+            log.add("gateway", 400, 0, "invalid JSON request body from client");
             ex.sendJson(400, Util.errObj("invalid json", "invalid_request_error"), cors());
             return;
         }
@@ -445,7 +446,7 @@ public final class Gateway {
     private void addLogError(Target tgt, JSONObject er, long t0, String operationId) {
         int status = er.optInt("status", 529);
         String note = er.optString("text");
-        log.complete(operationId, status, System.currentTimeMillis() - t0, note, 0, 0, 0);
+        log.complete(operationId, status, System.currentTimeMillis() - t0, "[provider] " + note, 0, 0, 0);
     }
 
     private void fin(JSONObject um, String name, int inTok, int outTok, String note,
@@ -1352,9 +1353,80 @@ public final class Gateway {
         return s.matches("(?s).*(unsupported|not supported|does not support|not support|unknown parameter|tool calling is disabled|image input is disabled|streaming is disabled|feature is disabled).*");
     }
 
+    /** Extracts the first tool call from either provider protocol. */
+    static JSONObject firstToolUse(JSONObject provider, JSONObject j) throws JSONException {
+        if (provider != null && "anthropic".equals(provider.optString("type"))) {
+            JSONArray c = j.optJSONArray("content");
+            if (c != null) for (int i = 0; i < c.length(); i++) {
+                JSONObject x = c.optJSONObject(i);
+                if (x != null && "tool_use".equals(x.optString("type"))) {
+                    return new JSONObject().put("id", x.optString("id")).put("name", x.optString("name"))
+                            .put("input", x.optJSONObject("input") == null ? new JSONObject() : x.getJSONObject("input"));
+                }
+            }
+            return null;
+        }
+        JSONArray choices = j.optJSONArray("choices");
+        JSONObject ch = choices == null || choices.length() == 0 ? null : choices.optJSONObject(0);
+        JSONObject msg = ch == null ? null : ch.optJSONObject("message");
+        JSONArray tc = msg == null ? null : msg.optJSONArray("tool_calls");
+        if (tc == null || tc.length() == 0) return null;
+        JSONObject first = tc.optJSONObject(0);
+        JSONObject fn = first.optJSONObject("function");
+        Object args = Util.repairJson(fn == null ? "{}" : fn.optString("arguments", "{}"));
+        return new JSONObject().put("id", first.optString("id"))
+                .put("name", fn == null ? "" : fn.optString("name"))
+                .put("input", args instanceof JSONObject ? args : new JSONObject());
+    }
+
+    /** Sends the tool result back and requires a final assistant answer (full tool cycle). */
+    private JSONObject runToolCycle(JSONObject m, JSONObject firstBody, JSONObject toolUse, JSONObject opts) throws Exception {
+        JSONObject res = new JSONObject();
+        JSONObject b = new JSONObject(firstBody.toString());
+        JSONArray msgs = b.getJSONArray("messages");
+        JSONObject assistant = new JSONObject();
+        assistant.put("role", "assistant");
+        JSONArray ac = new JSONArray();
+        ac.put(new JSONObject().put("type", "tool_use").put("id", toolUse.optString("id"))
+                .put("name", toolUse.optString("name"))
+                .put("input", toolUse.optJSONObject("input") == null ? new JSONObject() : toolUse.getJSONObject("input")));
+        assistant.put("content", ac);
+        msgs.put(assistant);
+        JSONObject user = new JSONObject();
+        user.put("role", "user");
+        JSONArray uc = new JSONArray();
+        uc.put(new JSONObject().put("type", "tool_result").put("tool_use_id", toolUse.optString("id"))
+                .put("content", "The weather in Tripoli is sunny, 25C."));
+        user.put("content", uc);
+        msgs.put(user);
+
+        Upstream.Call c2 = null;
+        long t0 = System.currentTimeMillis();
+        try {
+            c2 = up.callOnce(m, b, false, null, opts);
+            String txt = c2.readText(1024 * 1024);
+            res.put("ms", System.currentTimeMillis() - t0);
+            if (!c2.ok()) {
+                res.put("ok", false);
+                res.put("status", c2.status);
+                res.put("error", truncate(Util.redact(txt), 200));
+                return res;
+            }
+            JSONObject pr = parseResp(cfg.provider(m.optString("provider")), new JSONObject(txt));
+            String answer = pr.optString("text", "").trim();
+            res.put("ok", !answer.isEmpty());
+            res.put("text", truncate(answer, 60));
+            if (answer.isEmpty()) res.put("error", "لم يرجع جواباً بعد نتيجة الأداة");
+        } finally {
+            if (c2 != null) c2.release();
+        }
+        return res;
+    }
+
     public JSONObject runTest(JSONObject m, String kind) throws Exception {
         if (!"chat".equals(kind) && !"tools".equals(kind) && !"vision".equals(kind) && !"stream".equals(kind)) kind = "chat";
         long t0 = System.currentTimeMillis();
+        TestImages.ColorImage colorImage = null;
         JSONObject body = new JSONObject();
         body.put("max_tokens", 300);
         JSONArray msgs = new JSONArray();
@@ -1384,13 +1456,14 @@ public final class Gateway {
             choice.put("type", "auto");
             body.put("tool_choice", choice);
         } else if ("vision".equals(kind)) {
+            colorImage = TestImages.randomColorImage();
             JSONArray content = new JSONArray();
             JSONObject img = new JSONObject();
             img.put("type", "image");
             JSONObject src = new JSONObject();
             src.put("type", "base64");
             src.put("media_type", "image/png");
-            src.put("data", TestImages.RED_PNG);
+            src.put("data", colorImage.png);
             img.put("source", src);
             content.put(img);
             JSONObject text = new JSONObject();
@@ -1416,13 +1489,27 @@ public final class Gateway {
                     res.put("ms", System.currentTimeMillis() - t0);
                     res.put("error", truncate(Util.redact(txt), 220));
                 } else {
-                    String txt = call.readText(4000);
-                    boolean got = txt.contains("data:") || txt.contains("message_start");
+                    // Count separate SSE events as they arrive: one final blob is not proof of streaming.
+                    java.io.BufferedReader rd = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(call.in, java.nio.charset.StandardCharsets.UTF_8));
+                    int events = 0;
+                    long firstAt = 0, lastAt = 0;
+                    String line;
+                    while ((line = rd.readLine()) != null) {
+                        if (!line.startsWith("data:")) continue;
+                        events++;
+                        long now = System.currentTimeMillis();
+                        if (firstAt == 0) firstAt = now;
+                        lastAt = now;
+                    }
+                    boolean got = events >= 2;
                     res.put("ok", got);
+                    res.put("events", events);
+                    res.put("firstMs", firstAt == 0 ? 0 : firstAt - t0);
+                    res.put("lastMs", lastAt == 0 ? 0 : lastAt - t0);
                     res.put("status", call.status);
                     res.put("ms", System.currentTimeMillis() - t0);
-                    res.put("text", truncate(txt.replaceAll("\\s+", " "), 120));
-                    if (!got) res.put("error", "لم يصل أي بث");
+                    if (!got) res.put("error", events == 0 ? "لم يصل أي بث" : "وصل جزء واحد فقط، لا دليل على بث تدريجي");
                 }
             } else {
                 String txt = call.readText(4 * 1024 * 1024);
@@ -1444,12 +1531,23 @@ public final class Gateway {
                     res.put("ms", ms);
                     res.put("text", truncate(pr.optString("text", "").trim(), 80));
                     if ("tools".equals(kind)) {
-                        boolean ok = pr.optInt("tools", 0) > 0;
-                        res.put("ok", ok);
-                        if (!ok) res.put("error", "يقبل الأدوات لكنه لم يستدعها");
+                        JSONObject tu = firstToolUse(cfg.provider(m.optString("provider")), j);
+                        res.put("ok", tu != null);
+                        if (tu == null) {
+                            res.put("error", "يقبل الأدوات لكنه لم يستدعها");
+                        } else {
+                            res.put("tool", tu.optString("name"));
+                            JSONObject cycle = runToolCycle(m, body, tu, opts);
+                            res.put("cycle", cycle);
+                            if (!cycle.optBoolean("ok", false)) {
+                                res.put("ok", false);
+                                res.put("error", cycle.optString("error", "فشل إرجاع نتيجة الأداة"));
+                            }
+                        }
                     }
-                    if ("vision".equals(kind)) {
-                        boolean ok = Pattern.compile("red|أحمر|rouge|rojo", Pattern.CASE_INSENSITIVE).matcher(pr.optString("text", "")).find();
+                    if ("vision".equals(kind) && colorImage != null) {
+                        boolean ok = Pattern.compile(colorImage.expected, Pattern.CASE_INSENSITIVE)
+                                .matcher(pr.optString("text", "")).find();
                         res.put("ok", ok);
                         if (!ok) res.put("error", "قبل الصورة لكنه لم يتعرف على لونها");
                     }
