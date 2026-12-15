@@ -189,6 +189,15 @@ function modelOptions(sel, blank, chatOnly, withCombos) {
   return out;
 }
 function badge(text, cls) { return h("span", { class: "b " + (cls || ""), text: text }); }
+function healthBadge(m) {
+  var hh = m.health || "unknown";
+  var map = {
+    ok: ["يعمل", "ok"], slow: ["بطيء", "wn"], stopped: ["متوقف (مهلة)", "no"],
+    auth: ["فشل المصادقة", "no"], failed: ["فشل", "no"], unknown: ["غير معروف", ""]
+  };
+  var x = map[hh] || map.unknown;
+  return badge(x[0], x[1]);
+}
 function stat(label, value) { return h("div", null, h("b", { text: value }), h("small", { text: label })); }
 function uptime(sec) {
   sec = Number(sec || 0);
@@ -377,21 +386,49 @@ async function refreshOps(box) {
 }
 
 /* ---------------- 2) المزودون ---------------- */
+function providerTestBadge(p) {
+  var t = p.lastTest;
+  if (!t || !t.at) return badge("غير مختبر", "");
+  if (t.ok) return badge("متصل ✓", "ok");
+  if (t.kind === "auth") return badge("فشل المصادقة", "no");
+  if (t.kind === "connectivity" || t.kind === "connection" || t.kind === "timeout") return badge("فشل الاتصال", "no");
+  return badge("فشل: " + (t.kind || t.status || "?"), "no");
+}
 function tProv(m) {
   (S.providers || []).forEach(function (p) {
     var paths = [];
     if (p.chatPath) paths.push("chat: " + p.chatPath);
     if (p.messagesPath) paths.push("messages: " + p.messagesPath);
     if (p.modelsPath) paths.push("models: " + p.modelsPath);
-    m.appendChild(h("div", { class: "card tight" },
-      h("div", { class: "row" }, h("b", { text: p.name }), badge(p.type === "anthropic" ? "Anthropic" : "OpenAI")),
+    var off = p.enabled === false;
+    var models = (S.models || []).filter(function (x) { return x.provider === p.id; });
+    m.appendChild(h("div", { class: "card tight", style: off ? "opacity:.6" : "" },
+      h("div", { class: "row" }, h("b", { text: p.name }),
+        badge(p.type === "anthropic" ? "Anthropic" : "OpenAI"),
+        off ? badge("معطّل", "wn") : badge("مفعّل", "ok"),
+        providerTestBadge(p)),
       h("div", null, h("code", { text: p.baseUrl || "(بدون رابط)" })),
       h("div", { class: "mut" },
         (p.hasKey ? ("المفتاح: " + p.keyHint) : "بدون مفتاح") +
         " | طلبات/د: " + (p.rpm || "بلا حد") + " | تزامن: " + (p.concurrency || 4) +
+        " | نماذج: " + models.length +
         (p.allowInsecure ? " | HTTP مسموح" : "")),
       paths.length ? h("div", { class: "mut", text: paths.join("  |  ") }) : null,
+      p.lastTest && p.lastTest.at ? h("div", { class: "er",
+        text: new Date(p.lastTest.at).toLocaleString("ar") + " — " + (p.lastTest.message || "") + (p.lastTest.ms ? " (" + fmtMs(p.lastTest.ms) + ")" : "") }) : null,
       h("div", null,
+        btn("اختبار الاتصال", "g sm", async function () {
+          toast("جاري اختبار الاتصال والمصادقة…");
+          var r = await post("/api/provider/test", { id: p.id });
+          if (r.error) return toast("خطأ: " + String(r.error).slice(0, 120));
+          toast(r.ok ? "الاتصال ناجح" : "فشل: " + String(r.message || "").slice(0, 140));
+          load();
+        }),
+        btn(off ? "تفعيل" : "تعطيل", "g sm", async function () {
+          var r = await post("/api/provider", { id: p.id, name: p.name, type: p.type, baseUrl: p.baseUrl, auth: p.auth, headers: p.headers || {}, rpm: p.rpm, concurrency: p.concurrency, allowInsecure: !!p.allowInsecure, chatPath: p.chatPath || "", messagesPath: p.messagesPath || "", modelsPath: p.modelsPath || "", enabled: off });
+          if (r.error) return toast(apiErr(r));
+          S = r; toast(off ? "تم التفعيل" : "تم التعطيل"); draw();
+        }),
         btn("جلب النماذج", "", async function () {
           toast("جاري جلب النماذج…");
           var r = await post("/api/provider/fetch", { id: p.id });
@@ -467,6 +504,7 @@ function providerForm() {
           auth: auth.value, headers: headers.value.trim() || "{}",
           rpm: Number(rpm.value || 0), concurrency: Number(conc.value || 4),
           allowInsecure: insecure.checked,
+          enabled: EDP ? EDP.enabled !== false : true,
           chatPath: chatPath.value.trim(), messagesPath: msgPath.value.trim(), modelsPath: modPath.value.trim()
         };
         if (key.value.trim()) body.apiKey = key.value.trim();
@@ -519,6 +557,9 @@ function tModels(m) {
       btn("تعطيل المحدد", "g sm", function () { bulk("disable", selectedUids()); }),
       btn("إخفاء المحدد", "g sm", function () { bulk("hide", selectedUids()); }),
       btn("إظهار المحدد", "g sm", function () { bulk("unhide", selectedUids()); }),
+      btn("تمييز المحدد ★", "g sm", function () { bulk("favorite", selectedUids()); }),
+      btn("إلغاء تمييز المحدد", "g sm", function () { bulk("unfavorite", selectedUids()); }),
+      btn("حذف المحدد", "r sm", function () { if (confirm("حذف النماذج المحددة (" + selectedUids().length + ") نهائياً؟")) bulk("delete", selectedUids()); }),
       btn("فحص المحدد الشامل", "g sm", function () { runSelectedSuites(); }),
       btn("تفعيل الكل", "g sm", function () { bulk("enable"); }),
       btn("تعطيل الكل", "g sm", function () { bulk("disable"); }),
@@ -562,6 +603,7 @@ function filteredModels() {
     return true;
   });
   rows.sort(function (a, b) {
+    if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
     if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
     return a.id < b.id ? -1 : 1;
   });
@@ -591,6 +633,8 @@ function renderModelList() {
     box.appendChild(h("div", { class: "m" },
       h("div", { class: "row" },
         h("div", null, h("div", { class: "nm", text: mname(m) }), h("div", { class: "mut", text: provName(m.provider) + " • " + m.kind + " • ctx " + (m.ctx || "?") })),
+        healthBadge(m),
+        m.favorite ? badge("مفضّل ★", "ok") : null,
         h("label", { class: "chk" }, pick, h("span", { text: "اختيار" })),
         h("label", { class: "chk" }, on, h("span", { text: "مفعّل للاستخدام" })),
         h("label", { class: "chk" }, hidden, h("span", { text: "مخفي من القائمة" }))),
@@ -615,6 +659,12 @@ function renderModelList() {
         btn("صورة", "g sm", function () { runTest(m.uid, "vision"); }),
         btn("بث", "g sm", function () { runTest(m.uid, "stream"); }),
         btn("تعديل", "", function () { EDM = m.uid; draw(); }),
+        btn(m.favorite ? "إلغاء التمييز" : "تمييز ★", "g sm", function () { updateModel(m.uid, { favorite: !m.favorite }); }),
+        btn("اجعله افتراضياً", "g sm", function () { updateModel(m.uid, { default: true, enabled: true }); }),
+        btn("حذف", "r sm", async function () {
+          if (!confirm("حذف النموذج " + mname(m) + " نهائياً؟")) return;
+          await bulk("delete", [m.uid]);
+        }),
         cool ? btn("إلغاء المهلة", "g sm", async function () {
           var r = await post("/api/cooldown/reset", { uid: m.uid });
           if (r.error) return toast(apiErr(r));

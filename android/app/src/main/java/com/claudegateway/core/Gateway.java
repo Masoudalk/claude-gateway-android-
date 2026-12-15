@@ -191,6 +191,8 @@ public final class Gateway {
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (JSONObject m : list) {
             String uid = m.optString("uid");
+            // A disabled provider contributes no models to any route.
+            if (!cfg.providerEnabled(m.optString("provider"))) continue;
             if (seen.add(uid)) out.add(m);
         }
         return out;

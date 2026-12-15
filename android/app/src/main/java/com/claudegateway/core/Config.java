@@ -400,6 +400,7 @@ public final class Config {
             if (!p.has("chatPath")) p.put("chatPath", "");
             if (!p.has("messagesPath")) p.put("messagesPath", "");
             if (!p.has("allowInsecure")) p.put("allowInsecure", false);
+            if (!p.has("enabled")) p.put("enabled", true);
             if (p.has("apiKey") && !p.optString("apiKey", "").isEmpty()) {
                 String plain = p.optString("apiKey");
                 try { p.put("apiKeyEnc", vault.encrypt(plain)); } catch (Exception ignored) {}
@@ -685,6 +686,7 @@ public final class Config {
         m.put("vl", meta.optBoolean("vl", false) || Util.vlHint(id));
         m.put("enabled", false);
         m.put("hidden", false);
+        m.put("favorite", false);
         m.put("ctx", meta.optLong("ctx", 0));
         m.put("price", meta.optJSONObject("price") != null ? meta.getJSONObject("price") : price(0, 0));
         m.put("toolMode", "auto");
@@ -769,6 +771,7 @@ public final class Config {
             if (patch == null) patch = new JSONObject();
             if (patch.has("enabled")) m.put("enabled", patch.optBoolean("enabled"));
             if (patch.has("hidden")) m.put("hidden", patch.optBoolean("hidden"));
+            if (patch.has("favorite")) m.put("favorite", patch.optBoolean("favorite"));
             if (patch.has("alias")) m.put("alias", patch.optString("alias", "").trim());
             if (patch.has("kind")) m.put("kind", patch.optString("kind"));
             if (patch.has("ctx")) m.put("ctx", Util.numInt(patch.opt("ctx"), 0, 10_000_000, 0));
@@ -783,6 +786,7 @@ public final class Config {
             for (String flag : new String[]{"noImages", "noSystem", "mergeRoles"}) {
                 if (patch.has(flag)) m.put(flag, patch.optBoolean(flag));
             }
+            if (patch.optBoolean("default", false)) root.getJSONObject("settings").put("defaultModel", uid);
             if (patch.has("enabled") && patch.optBoolean("enabled")) autoDefaultLocked();
             dirty = true;
             return m;
@@ -813,12 +817,17 @@ public final class Config {
                 else if ("disable".equals(action)) m.put("enabled", false);
                 else if ("hide".equals(action)) m.put("hidden", true);
                 else if ("unhide".equals(action)) m.put("hidden", false);
+                else if ("favorite".equals(action)) m.put("favorite", true);
+                else if ("unfavorite".equals(action)) m.put("favorite", false);
                 else if ("hideFailed".equals(action)) { if (failed) m.put("hidden", true); }
                 else if ("enableWorking".equals(action)) { if (ok) m.put("enabled", true); }
                 else if ("disableFailed".equals(action)) { if (failed) m.put("enabled", false); }
-                else if ("deleteFailed".equals(action)) { if (failed) models.remove(u); }
+                else if ("delete".equals(action) || "deleteFailed".equals(action)) {
+                    if ("delete".equals(action) || failed) models.remove(u);
+                }
             }
             pruneCombosLocked();
+            sanitizeSelectionsLocked();
             autoDefaultLocked();
             dirty = true;
             return publicStateLocked(false, 0, port(), 0);
@@ -880,10 +889,24 @@ public final class Config {
                 }
             }
             if (p == null) {
+                // Editing must never create a duplicate: adopt an existing provider with the
+                // same endpoint (or the same name) instead of appending a second copy.
+                String wanted = Util.trimU(b.optString("baseUrl", ""));
+                String wantedName = b.optString("name", "").trim();
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject x = arr.optJSONObject(i);
+                    if (x == null) continue;
+                    boolean sameUrl = !wanted.isEmpty() && wanted.equals(Util.trimU(x.optString("baseUrl", "")));
+                    boolean sameName = !wantedName.isEmpty() && wantedName.equals(x.optString("name", "").trim());
+                    if (sameUrl || sameName) { p = x; break; }
+                }
+            }
+            if (p == null) {
                 p = new JSONObject();
                 String name = b.optString("name", "مزود");
                 p.put("id", Util.slug(name) + "-" + Integer.toString((int) (Math.random() * 46656), 36));
                 p.put("headers", new JSONObject());
+                p.put("enabled", true);
                 arr.put(p);
             }
             p.put("name", b.optString("name", p.optString("name", "مزود")).trim().substring(0, Math.min(60, b.optString("name", p.optString("name", "مزود")).trim().length())));
@@ -914,6 +937,7 @@ public final class Config {
             if (b.has("chatPath")) p.put("chatPath", Util.pathWithSlash(b.optString("chatPath")));
             if (b.has("messagesPath")) p.put("messagesPath", Util.pathWithSlash(b.optString("messagesPath")));
             if (b.has("allowInsecure")) p.put("allowInsecure", b.optBoolean("allowInsecure"));
+            if (b.has("enabled")) p.put("enabled", b.optBoolean("enabled"));
             String base = p.optString("baseUrl", "");
             if (!base.isEmpty()) {
                 if (!(base.startsWith("http://") || base.startsWith("https://"))) {
@@ -933,6 +957,33 @@ public final class Config {
             return Util.isLoopbackHost(new java.net.URI(base).getHost());
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /** Stores the outcome of a real connectivity/authentication test for the provider card. */
+    public void setProviderTest(String id, JSONObject result) throws JSONException {
+        synchronized (lock) {
+            JSONObject p = providerLocked(id);
+            if (p == null) return;
+            p.put("lastTest", result == null ? new JSONObject() : new JSONObject(result.toString()));
+            dirty = true;
+        }
+    }
+
+    private JSONObject providerLocked(String id) {
+        JSONArray arr = root.optJSONArray("providers");
+        if (arr == null) return null;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject p = arr.optJSONObject(i);
+            if (p != null && id != null && id.equals(p.optString("id"))) return p;
+        }
+        return null;
+    }
+
+    public boolean providerEnabled(String id) {
+        synchronized (lock) {
+            JSONObject p = providerLocked(id);
+            return p == null || p.optBoolean("enabled", true);
         }
     }
 
@@ -1277,7 +1328,11 @@ public final class Config {
         java.util.Collections.sort(keys);
         for (String k : keys) {
             JSONObject m = models.optJSONObject(k);
-            if (m != null) a.put(new JSONObject(m.toString()));
+            if (m != null) {
+                JSONObject copy = new JSONObject(m.toString());
+                copy.put("health", Util.modelHealth(m, System.currentTimeMillis()));
+                a.put(copy);
+            }
         }
         return a;
     }

@@ -183,6 +183,36 @@ public final class Admin {
             }
             return;
         }
+        if ("/api/provider/test".equals(p)) {
+            JSONObject pr = cfg.provider(b.optString("id"));
+            if (pr == null) {
+                sendApiError(ex, 404, "مزود غير موجود");
+                return;
+            }
+            JSONObject result = new JSONObject();
+            result.put("at", System.currentTimeMillis());
+            long t0 = System.currentTimeMillis();
+            try {
+                JSONObject r = gw.fetchModels(pr);
+                result.put("ok", true);
+                result.put("kind", "connectivity");
+                result.put("status", 200);
+                result.put("message", "اتصال ناجح (" + r.optInt("total", 0) + " نموذج)");
+            } catch (Exception e) {
+                int status = e instanceof HttpError ? ((HttpError) e).status : 0;
+                String msg = Util.redact(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                if (msg.length() > 220) msg = msg.substring(0, 220);
+                result.put("ok", false);
+                result.put("kind", Util.errorKind(status, msg));
+                result.put("status", status);
+                result.put("message", msg);
+            }
+            result.put("ms", System.currentTimeMillis() - t0);
+            cfg.setProviderTest(pr.optString("id"), result);
+            cfg.markDirty();
+            ex.sendJson(200, result);
+            return;
+        }
         if ("/api/model/add".equals(p)) {
             JSONObject pr = cfg.provider(b.optString("provider"));
             String id = b.optString("id", "").trim();

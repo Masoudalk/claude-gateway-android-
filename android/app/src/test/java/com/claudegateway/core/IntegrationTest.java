@@ -312,6 +312,26 @@ public class IntegrationTest {
     }
 
     @Test
+    public void disabledProviderIsExcludedFromRouting() throws Exception {
+        cfg.upsertProvider(new JSONObject().put("id", pid).put("enabled", false));
+        Resp r = call("POST", "/v1/messages", messageBody(false));
+        assertEquals(409, r.status);
+        assertEquals(0, upstreamCalls.get());
+        assertTrue(r.body.contains("مفعّل"));
+    }
+
+    @Test
+    public void providerTestEndpointPersistsConnectivityResult() throws Exception {
+        Resp r = call("POST", "/api/provider/test", new JSONObject().put("id", pid).toString(),
+                "x-admin-token", cfg.adminToken());
+        assertEquals(200, r.status);
+        JSONObject j = new JSONObject(r.body);
+        assertTrue(j.optBoolean("ok"));
+        JSONObject prov = cfg.provider(pid);
+        assertTrue(prov.getJSONObject("lastTest").optBoolean("ok"));
+    }
+
+    @Test
     public void translatesRequestAndResponseOverRealSockets() throws Exception {
         Resp r = call("POST", "/v1/messages", messageBody(false));
         assertEquals(200, r.status);

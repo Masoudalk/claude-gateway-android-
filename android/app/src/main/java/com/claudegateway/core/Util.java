@@ -389,8 +389,7 @@ public final class Util {
     }
 
     /** Classifies an upstream failure for routing policy and the request log. */
-    public static String errorKind(int status, String text) {
-        String t = text == null ? "" : text.toLowerCase(Locale.ROOT);
+    public static String errorKind(int status, String text) {        String t = text == null ? "" : text.toLowerCase(Locale.ROOT);
         if (status == 0) return t.contains("timeout") ? "timeout" : "connection";
         if (status == 401 || status == 403) return "auth";
         if (status == 402) return "budget";
@@ -404,5 +403,24 @@ public final class Util {
         }
         if (status >= 500) return "server";
         return "error";
+    }
+
+    /**
+     * Health of one model, derived only from recorded evidence:
+     * auth failure &gt; stopped (cooldown) &gt; tested ok (slow if &gt; 20s) &gt; unknown.
+     */
+    public static String modelHealth(JSONObject m, long now) {
+        if (m == null) return "unknown";
+        JSONObject cool = m.optJSONObject("cool");
+        String coolErr = cool == null ? "" : cool.optString("err", "");
+        if (coolErr.contains("401") || coolErr.contains("403")) return "auth";
+        if (cool != null && cool.optLong("until", 0) > now) return "stopped";
+        JSONObject test = m.optJSONObject("test");
+        JSONObject chat = test == null ? null : test.optJSONObject("chat");
+        if (chat != null && chat.has("ok")) {
+            if (!chat.optBoolean("ok")) return "failed";
+            return chat.optLong("ms", 0) > 20000 ? "slow" : "ok";
+        }
+        return "unknown";
     }
 }

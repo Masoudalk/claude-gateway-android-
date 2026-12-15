@@ -338,4 +338,87 @@ public class ConfigTest {
         assertTrue(c.saveError() == null || c.saveError().isEmpty());
         assertFalse(c.health().optBoolean("dirty"));
     }
+
+    @Test
+    public void providerEditByIdenticalUrlDoesNotCreateDuplicate() throws Exception {
+        Config c = open();
+        JSONObject first = provider(c, "sk-dup-123456789");
+        JSONObject edit = new JSONObject()
+                .put("name", "Renamed")
+                .put("type", "openai")
+                .put("baseUrl", "https://example.com/v1");
+        JSONObject updated = c.upsertProvider(edit);
+        assertEquals(1, c.providers().length());
+        assertEquals(first.optString("id"), updated.optString("id"));
+        assertEquals("Renamed", c.providers().getJSONObject(0).optString("name"));
+    }
+
+    @Test
+    public void providerTestResultPersistsAndKeyStaysMasked() throws Exception {
+        File f = new File(tmp.getRoot(), "config.json");
+        Config c = open();
+        JSONObject p = provider(c, "sk-prov-test-123456");
+        c.setProviderTest(p.optString("id"), new JSONObject()
+                .put("ok", true).put("kind", "connectivity").put("at", 123L).put("message", "ok"));
+        c.save();
+
+        Config b = new Config(f, new FakeVault());
+        b.load();
+        JSONObject pub = b.publicState(true, 1, 4000).getJSONArray("providers").getJSONObject(0);
+        assertTrue(pub.getJSONObject("lastTest").optBoolean("ok"));
+        assertFalse(pub.has("apiKeyEnc"));
+        assertFalse(pub.toString().contains("sk-prov-test"));
+    }
+
+    @Test
+    public void providerEnabledFlagDefaultsTrueAndCanBeDisabled() throws Exception {
+        Config c = open();
+        JSONObject p = provider(c, "sk-enable-12345678");
+        assertTrue(c.providerEnabled(p.optString("id")));
+        c.upsertProvider(new JSONObject().put("id", p.optString("id")).put("enabled", false));
+        assertFalse(c.providerEnabled(p.optString("id")));
+        assertFalse(c.publicState(true, 1, 4000).getJSONArray("providers").getJSONObject(0).optBoolean("enabled", true));
+    }
+
+    @Test
+    public void modelDeleteRemovesFromCombosAndSelections() throws Exception {
+        Config c = open();
+        JSONObject p = provider(c, "sk-del-123456789");
+        JSONObject m1 = c.addManualModel(p.optString("id"), "m1", "");
+        JSONObject m2 = c.addManualModel(p.optString("id"), "m2", "");
+        c.updateModel(m1.optString("uid"), new JSONObject().put("enabled", true));
+        c.applySettings(new JSONObject().put("defaultModel", m1.optString("uid")));
+        JSONObject combo = c.upsertCombo(new JSONObject().put("name", "route")
+                .put("steps", new org.json.JSONArray().put(m1.optString("uid")).put(m2.optString("uid"))));
+
+        c.bulkModels("delete", new org.json.JSONArray().put(m1.optString("uid")));
+        assertEquals(null, c.model(m1.optString("uid")));
+        JSONObject saved = c.combo(combo.optString("id"));
+        assertEquals(1, saved.getJSONArray("steps").length());
+        assertEquals(m2.optString("uid"), saved.getJSONArray("steps").optString(0));
+        org.junit.Assert.assertNotEquals(m1.optString("uid"), c.settings().optString("defaultModel"));
+    }
+
+    @Test
+    public void favoriteHiddenDefaultAndHealthAreExposed() throws Exception {
+        Config c = open();
+        JSONObject p = provider(c, "sk-flags-12345678");
+        JSONObject m = c.addManualModel(p.optString("id"), "flag-model", "");
+        String uid = m.optString("uid");
+        JSONObject up = c.updateModel(uid, new JSONObject()
+                .put("favorite", true).put("hidden", true).put("default", true).put("enabled", true));
+        assertTrue(up.optBoolean("favorite"));
+        assertTrue(up.optBoolean("hidden"));
+        assertEquals(uid, c.settings().optString("defaultModel"));
+
+        JSONObject row = c.publicState(true, 1, 4000).getJSONArray("models").getJSONObject(0);
+        assertEquals("unknown", row.optString("health"));
+
+        JSONObject test = new JSONObject().put("chat", new JSONObject().put("ok", true).put("ms", 500));
+        c.model(uid).put("test", test);
+        assertEquals("ok", Util.modelHealth(c.model(uid), System.currentTimeMillis()));
+
+        c.model(uid).put("cool", new JSONObject().put("until", System.currentTimeMillis() + 60000).put("err", "401 invalid key"));
+        assertEquals("auth", Util.modelHealth(c.model(uid), System.currentTimeMillis()));
+    }
 }
