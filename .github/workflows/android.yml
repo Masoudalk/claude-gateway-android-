@@ -98,6 +98,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
 
       - name: Install SDK platform and build tools
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
