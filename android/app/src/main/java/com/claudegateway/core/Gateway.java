@@ -392,6 +392,11 @@ public final class Gateway {
                     else if ("audio".equals(modality)) meta.put("audio", true);
                     else if ("video".equals(modality)) meta.put("video", true);
                 }
+                if (x.optBoolean("reasoning", false)) meta.put("reasoning", true);
+                JSONArray sp = x.optJSONArray("supported_parameters");
+                if (sp != null) for (int k = 0; k < sp.length(); k++) {
+                    if ("reasoning".equals(sp.optString(k))) { meta.put("reasoning", true); break; }
+                }
                 String dn = x.optString("display_name", "");
                 if (dn.isEmpty()) dn = x.optString("displayName", "");
                 if (!dn.isEmpty()) meta.put("displayName", dn);
@@ -1859,8 +1864,10 @@ public final class Gateway {
                             new java.io.InputStreamReader(call.in, java.nio.charset.StandardCharsets.UTF_8));
                     int events = 0;
                     long firstAt = 0, lastAt = 0;
+                    boolean sawDone = false;
                     String line;
                     while ((line = rd.readLine()) != null) {
+                        if (line.contains("[DONE]") || line.contains("message_stop")) sawDone = true;
                         if (!line.startsWith("data:")) continue;
                         events++;
                         long now = System.currentTimeMillis();
@@ -1870,6 +1877,7 @@ public final class Gateway {
                     boolean got = events >= 2;
                     res.put("ok", got);
                     res.put("events", events);
+                    res.put("done", sawDone);
                     res.put("firstMs", firstAt == 0 ? 0 : firstAt - t0);
                     res.put("lastMs", lastAt == 0 ? 0 : lastAt - t0);
                     res.put("status", call.status);

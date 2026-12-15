@@ -2,7 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: [main, agent/**]
+    branches: [main, agent/**, feat/**]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -51,11 +51,39 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon assembleRelease
 
+      - name: Test summary
+        if: always()
+        working-directory: android
+        run: |
+          python3 - <<'PYEOF'
+          import glob, os, xml.etree.ElementTree as ET
+          total = fail = err = skip = 0
+          for f in glob.glob('app/build/test-results/testDebugUnitTest/*.xml'):
+              r = ET.parse(f).getroot()
+              total += int(r.get('tests', 0)); fail += int(r.get('failures', 0))
+              err += int(r.get('errors', 0)); skip += int(r.get('skipped', 0))
+          line = f"**Tests:** {total} total, {fail} failures, {err} errors, {skip} skipped"
+          print(line)
+          summary = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary:
+              with open(summary, 'a', encoding='utf-8') as sf:
+                  sf.write('## Claude Gateway build status\n\n' + line + '\n\n')
+                  sf.write('Artifacts: debug APK, unsigned release APK, checksums, test reports.\n')
+          PYEOF
+
       - name: Checksums
         working-directory: android
         run: |
-          sha256sum app/build/outputs/apk/debug/app-debug.apk
-          sha256sum app/build/outputs/apk/release/*.apk
+          sha256sum app/build/outputs/apk/debug/app-debug.apk > SHA256SUMS.txt
+          sha256sum app/build/outputs/apk/release/*.apk >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: android/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

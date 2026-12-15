@@ -36,6 +36,7 @@ public final class Config {
     private volatile String saveError = "";
     private volatile boolean backupAvailable;
     private volatile String quarantinedPath = "";
+    private volatile long lastSavedAt;
 
     /** Test seam: lets tests simulate a transient read failure without touching the filesystem. */
     interface FileReader {
@@ -296,6 +297,7 @@ public final class Config {
             h.put("backupAvailable", backupAvailable);
             h.put("quarantined", quarantinedPath);
             h.put("dirty", dirty);
+            h.put("lastSavedAt", lastSavedAt);
         } catch (JSONException ignored) {
         }
         return h;
@@ -455,6 +457,7 @@ public final class Config {
             } else {
                 if (!caps.has("audio")) caps.put("audio", "unknown");
                 if (!caps.has("video")) caps.put("video", "unknown");
+                if (!caps.has("reasoning")) caps.put("reasoning", "unknown");
             }
             JSONObject cool = new JSONObject();
             cool.put("until", 0);
@@ -552,6 +555,7 @@ public final class Config {
             }
             dirty = false;
             saveError = "";
+            lastSavedAt = System.currentTimeMillis();
         } catch (Exception e) {
             // Keep running with in-memory config; the dashboard shows the failure via health().
             dirty = true;
@@ -748,6 +752,7 @@ public final class Config {
         caps.put("stream", "unknown");
         caps.put("audio", meta.optBoolean("audio", false) ? "yes" : "unknown");
         caps.put("video", meta.optBoolean("video", false) ? "yes" : "unknown");
+        caps.put("reasoning", (meta.optBoolean("reasoning", false) || Util.reasoningHint(id)) ? "yes" : "unknown");
         m.put("caps", caps);
         return m;
     }
@@ -785,6 +790,11 @@ public final class Config {
                 }
                 if (meta.optBoolean("audio", false) && "unknown".equals(caps.optString("audio"))) { caps.put("audio", "yes"); changed = true; }
                 if (meta.optBoolean("video", false) && "unknown".equals(caps.optString("video"))) { caps.put("video", "yes"); changed = true; }
+                if ("unknown".equals(caps.optString("reasoning"))
+                        && (meta.optBoolean("reasoning", false) || Util.reasoningHint(m.optString("id", "")))) {
+                    caps.put("reasoning", "yes");
+                    changed = true;
+                }
             }
             m.put("_added", added);
             m.put("_changed", changed);
@@ -958,6 +968,7 @@ public final class Config {
         if ("noStream".equals(cap)) return "no".equals(caps.optString("stream"));
         if ("audio".equals(cap)) return "yes".equals(caps.optString("audio"));
         if ("video".equals(cap)) return "yes".equals(caps.optString("video"));
+        if ("reasoning".equals(cap)) return "yes".equals(caps.optString("reasoning"));
         return true;
     }
 

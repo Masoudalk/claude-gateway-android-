@@ -19,7 +19,7 @@ import java.util.regex.Pattern;
 public final class Util {
     private Util() {}
 
-    public static final String VERSION = "3.1.0";
+    public static final String VERSION = "3.2.0";
 
     public static String trimU(String u) {
         if (u == null) return "";
@@ -248,6 +248,13 @@ public final class Util {
     public static boolean vlHint(String id) {
         return Pattern.compile("(-vl|vision|vlm|omni|pixtral|llava|neva|vila|paligemma|fuyu|multimodal|gemma-3|llama-4)",
                 Pattern.CASE_INSENSITIVE).matcher(String.valueOf(id == null ? "" : id)).find();
+    }
+
+    /** Declared (never tested) hint that a model reasons: o-series, R1, QwQ, "reasoning", "thinking". */
+    public static boolean reasoningHint(String id) {
+        String s = String.valueOf(id == null ? "" : id).toLowerCase(Locale.ROOT);
+        return Pattern.compile("(^|[^a-z0-9])(o[0-9](mini|preview|pro)?|r1|qwq)([^a-z0-9]|$)|reasoning|reasoner|thinking|sk-1",
+                Pattern.CASE_INSENSITIVE).matcher(s).find();
     }
 
     public static int estimateTokens(JSONObject b) {

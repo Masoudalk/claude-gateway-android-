@@ -265,6 +265,7 @@ var PRIMARY_TABS = ["conn", "prov", "models", "test", "cc"];
 function draw() {
   if (!S) return;
   if (OPS_TIMER) { clearInterval(OPS_TIMER); OPS_TIMER = null; }
+  if (LOG_LIVE_TIMER) { clearInterval(LOG_LIVE_TIMER); LOG_LIVE_TIMER = null; }
   renderBnav();
   var m = $("main");
   m.textContent = "";
@@ -361,7 +362,7 @@ function tConn(m) {
     }),
     h("div", { class: "row" }, h("b", { text: "النموذج الافتراضي" }), h("code", { text: def || "غير محدد" })),
     h("div", { class: "row" }, h("b", { text: "الاحتياطي العام" }), h("code", { text: selLabel(s.fallbackModel) || "غير محدد" })),
-    h("p", { class: "sec", text: S.persistencePending ? "تحذير: توجد تغييرات لم يتم تأكيد حفظها على القرص." : "حالة الحفظ: لا توجد تغييرات معلّقة." })
+    h("p", { class: "sec", text: (S.persistencePending ? "تحذير: توجد تغييرات لم يتم تأكيد حفظها على القرص." : "حالة الحفظ: لا توجد تغييرات معلّقة.") + (health.lastSavedAt ? (" | آخر حفظ: " + new Date(health.lastSavedAt).toLocaleString("ar")) : "") })
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -679,7 +680,7 @@ function tModels(m) {
     [ ["all", "كل القدرات"], ["healthy", "ناجح نصياً"], ["failed", "فشل نصي معروف"], ["untested", "غير مختبر نصياً"],
       ["image", "يدعم الصور (مختبر/معلن)"], ["noImage", "لا يدعم الصور (مؤكد)"], ["tools", "يدعم الأدوات"],
       ["noTools", "لا يدعم الأدوات (مؤكد)"], ["stream", "يدعم البث"], ["noStream", "لا يدعم البث (مؤكد)"],
-      ["audio", "يعلن دعم الصوت"], ["video", "يعلن دعم الفيديو"] ]
+      ["audio", "يعلن دعم الصوت"], ["video", "يعلن دعم الفيديو"], ["reasoning", "نماذج تفكير (معلن)"] ]
       .map(function (x) { return h("option", { value: x[0], selected: VIS.capability === x[0] }, x[1]); }));
   var enF = h("select", { onchange: function () { VIS.enabled = this.value; renderModelList(); } },
     [["all", "الحالة: الكل"], ["on", "المفعلة فقط"], ["off", "المعطلة فقط"]].map(function (x) {
@@ -824,6 +825,7 @@ function renderModelList() {
       h("div", { class: "row" },
         h("div", null, h("div", { class: "nm", text: mname(m) }), h("div", { class: "mut", text: provName(m.provider) + " • " + m.kind + " • ctx " + (m.ctx || "?") })),
         healthBadge(m),
+        m.uid === (S.settings || {}).defaultModel ? badge("افتراضي", "ok") : null,
         m.favorite ? badge("مفضّل ★", "ok") : null,
         h("label", { class: "chk" }, pick, h("span", { text: "اختيار" })),
         h("label", { class: "chk" }, on, h("span", { text: "مفعّل للاستخدام" })),
@@ -835,6 +837,7 @@ function renderModelList() {
         badge("بث: " + (caps.stream || "unknown"), caps.stream === "yes" ? "ok" : (caps.stream === "no" ? "no" : "wn")),
         badge("صوت: " + (caps.audio || "unknown"), caps.audio === "yes" ? "ok" : "wn"),
         badge("فيديو: " + (caps.video || "unknown"), caps.video === "yes" ? "ok" : "wn"),
+        badge("تفكير: " + (caps.reasoning || "unknown"), caps.reasoning === "yes" ? "ok" : "wn"),
         m.toolMode && m.toolMode !== "auto" ? badge("tools:" + m.toolMode, "wn") : null,
         m.noImages ? badge("noImages", "wn") : null,
         m.noSystem ? badge("noSystem", "wn") : null,
@@ -1287,9 +1290,28 @@ async function tcTestProviders() {
 }
 
 /* ---------------- 7) السجل ---------------- */
+var LOG_LIVE_TIMER = null;
 function tLog(m) {
   var box = h("div", { id: "logbox", class: "card" });
   var auto = h("input", { type: "checkbox" });
+  var liveBox = h("div", { class: "card" }, h("h2", { text: "الطلبات الجارية لحظياً" }), h("div", { class: "mut", text: "…" }));
+  m.appendChild(liveBox);
+  if (LOG_LIVE_TIMER) clearInterval(LOG_LIVE_TIMER);
+  LOG_LIVE_TIMER = setInterval(async function () {
+    if (TAB !== "log") { clearInterval(LOG_LIVE_TIMER); LOG_LIVE_TIMER = null; return; }
+    var r = await get("/api/ops");
+    if (!r || r.error) return;
+    var act = r.active || [];
+    liveBox.textContent = "";
+    liveBox.appendChild(h("h2", { text: "الطلبات الجارية لحظياً (" + act.length + ")" }));
+    if (!act.length) { liveBox.appendChild(h("div", { class: "mut", text: "لا توجد طلبات جارية." })); return; }
+    act.forEach(function (a) {
+      liveBox.appendChild(h("div", { class: "det row" },
+        h("b", { text: a.model || a.requestedModel || "?" }),
+        h("span", { class: "mut", text: [a.provider || "", a.state || "", (a.attempt || 0) + "/" + (a.totalAttempts || 0), a.stream ? "بث" : ""].filter(Boolean).join(" • ") }),
+        a.fallback && a.fallbackReason ? h("div", { class: "er", text: a.fallbackReason }) : null));
+    });
+  }, 2000);
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "سجل الطلبات" }),
     h("div", { class: "row" },
@@ -1317,7 +1339,7 @@ async function loadLog(box) {
   var log = r.log || [];
   if (!log.length) { box.appendChild(h("div", { class: "mut", text: "لا توجد طلبات بعد." })); return; }
   box.appendChild(h("div", { class: "tblwrap" }, h("table", null,
-    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "المزوّد", "النوع", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
+    h("thead", null, h("tr", null, ["الوقت", "المطلوب من Claude Code", "المنفّذ فعلياً", "مصدر الاختيار", "المزوّد", "النوع", "المحاولات", "الحالة", "الزمن", "دخل/خرج", "ملاحظة"].map(function (x) { return h("th", { text: x }); }))),
     h("tbody", null, log.map(function (e) {
       var switched = e.model && e.requestedModel && e.model !== e.requestedModel;
       var attempts = (e.attempts || []).map(function (x) {
@@ -1328,6 +1350,7 @@ async function loadLog(box) {
         h("td", { text: e.t || "" }),
         h("td", { text: e.requestedModel || "—" }),
         h("td", null, h("span", { text: e.model || "—" }), switched ? badge("تم التحويل", "wn") : null),
+        h("td", { class: "mut", dir: "ltr", text: [e.resolutionSource || "", e.tier || "", e.combo ? "combo" : "", e.strategy && e.strategy !== "single" ? e.strategy : ""].filter(Boolean).join(" / ") || "—" }),
         h("td", { text: provName(e.provider) || e.provider || "—" }),
         h("td", null, badge(e.type || (e.stream ? "streaming" : "text"),
           e.type === "tools" ? "ok" : e.type === "images" ? "wn" : "")),
@@ -1452,6 +1475,7 @@ function tSet(m) {
     return h("option", { value: k, selected: s.safeguardMode === k }, k);
   }));
   var sgModel = h("select", null, modelOptions(s.classifierModel || "", "— استخدم haiku ثم النموذج الحالي —", true, false));
+  var syncInt = h("input", { type: "number", value: s.syncIntervalMin || 0, min: 0, max: 10080 });
 
   m.appendChild(h("div", { class: "card" },
     h("h2", { text: "النماذج الافتراضية" }),
@@ -1469,7 +1493,8 @@ function tSet(m) {
     h("div", { class: "grid" }, field("منفذ البوابة", port)),
     h("label", { class: "chk" }, wake, h("span", { text: "إبقاء المعالج مستيقظاً في الخلفية (Wake Lock)" })),
     h("p", { class: "sec", text: "تغيير المنفذ يحتاج إعادة تشغيل الخدمة (من الإشعار: إيقاف ثم فتح التطبيق)." }),
-    h("div", { class: "grid" }, field("حد التوكنات الأقصى", maxTok), field("timeout ثانية", timeout), field("خمول البث ثانية", idle), field("إعادة المحاولة", retries))
+    h("div", { class: "grid" }, field("حد التوكنات الأقصى", maxTok), field("timeout ثانية", timeout), field("خمول البث ثانية", idle), field("إعادة المحاولة", retries)),
+    field("تحديث دوري للنماذج من كل المزودين (دقيقة، 0 = معطّل)", syncInt)
   ));
 
   m.appendChild(h("div", { class: "card" },
@@ -1496,7 +1521,8 @@ function tSet(m) {
         retries: Number(retries.value || 0), dailyBudgetUsd: Number(budget.value || 0),
         emulateTools: emu.checked, stripImages: stripImg.checked, stripThink: stripThink.checked,
         corsOpen: cors.checked, wakeLock: wake.checked, port: Number(port.value || 4000),
-        safeguardMode: sgMode.value, classifierModel: sgModel.value
+        safeguardMode: sgMode.value, classifierModel: sgModel.value,
+        syncIntervalMin: Number(syncInt.value || 0)
       };
       if (access.value.trim()) body.accessKey = access.value.trim();
       if (clearKey.checked) body.clearAccessKey = true;
