@@ -162,11 +162,15 @@ com.claudegateway.app  (طبقة أندرويد)
 
 lint: 0 errors.
 
-## 6) حالة CI
+## 6) حالة CI (نهائية)
 
-يُحدَّث بعد كل دفع/دمج: العمل على الفرع `feat/pro-gateway-redesign` → PR → CI
-(اختبارات + lint + بناء + artifacts) → دمج بعد اخضرار CI → وسم v3.2.0 ينشر
-Release APK + Debug APK + SHA256SUMS. (الانتهاء الفعلي يُراجع في صفحة Actions.)
+- PR #2 على الفرع `feat/pro-gateway-redesign`: **نجاح كامل** (اختبارات + lint + بناء
+  debug/release + Test summary + checksums + artifacts) — تشغيلان (push وPR) اخضرّا.
+- الدمج في `main`: commit `f324d04` (Merge pull request #2)، وتشغيل CI على main أخضر.
+- الوسم `v3.2.0`: تشغيل النشر **ناجح** ونشر GitHub Release يضم:
+  `app-debug.apk` (165,886 بايت)، `app-release-unsigned.apk` (114,531 بايت)،
+  `SHA256SUMS.txt`. بصمات النشر موثقة في أصول الـRelease (وتختلف عن المحلية لأن
+  CI يبني بمفتاح debug مؤقت خاص بتشغيله).
 
 ## 7/8) روابط APK
 
