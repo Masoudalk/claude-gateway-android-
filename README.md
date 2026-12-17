@@ -40,8 +40,11 @@ cd android
 ```
 
 The GitHub Actions workflow (`.github/workflows/android.yml`) runs all of the above, uploads both
-APKs, prints SHA-256 checksums and keeps the test reports. A `v*` tag additionally publishes a
-release when `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` secrets exist.
+APKs as CI artifacts, prints SHA-256 checksums and keeps the test reports. A `v*` tag publishes
+only a signature-verified release APK and checksums, and fails closed unless the
+`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD` repository secrets are set.
+Do not distribute CI debug APKs as upgrades: their signing key is temporary. CodeQL scans Java
+on pushes, pull requests and a weekly schedule; Dependabot checks Gradle and Actions updates weekly.
 
 ## Use with Claude Code
 

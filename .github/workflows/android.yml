@@ -68,7 +68,7 @@ jobs:
           if summary:
               with open(summary, 'a', encoding='utf-8') as sf:
                   sf.write('## Claude Gateway build status\n\n' + line + '\n\n')
-                  sf.write('Artifacts: debug APK, unsigned release APK, checksums, test reports.\n')
+                  sf.write('Artifacts: debug APK, unsigned release APK (CI only), checksums, test reports.\n')
           PYEOF
 
       - name: Checksums
@@ -139,10 +139,16 @@ jobs:
       - name: Decode signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
-          fi
+          : "${KEYSTORE_BASE64:?Missing required KEYSTORE_BASE64 secret}"
+          : "${KEYSTORE_PASSWORD:?Missing required KEYSTORE_PASSWORD secret}"
+          : "${KEY_ALIAS:?Missing required KEY_ALIAS secret}"
+          : "${KEY_PASSWORD:?Missing required KEY_PASSWORD secret}"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          test -s release.keystore
 
       - name: Build release APK
         working-directory: android
@@ -153,19 +159,20 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
 
-      - name: Build debug APK (sideloading)
-        working-directory: android
-        run: ./gradlew --no-daemon assembleDebug
+      - name: Verify release APK signature
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
 
       - name: Checksums and attach to release
         working-directory: android
         run: |
-          sha256sum app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/*.apk > SHA256SUMS.txt
+          sha256sum app/build/outputs/apk/release/app-release.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Attach APKs to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/app-release.apk
             android/SHA256SUMS.txt
